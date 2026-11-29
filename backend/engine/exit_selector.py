@@ -14,7 +14,7 @@ This is deliberately slow to switch, so a lucky streak does not change how real 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 STYLES = ("normal", "hitrun")
@@ -61,6 +61,13 @@ class ExitStyleSelector:
         self.min_samples = min_samples
         self.z = z
         self.groups: dict[str, _Group] = {}
+
+    def to_dict(self) -> dict:
+        return {key: asdict(group) for key, group in self.groups.items()}
+
+    def load_dict(self, payload: dict) -> None:
+        self.groups = {key: _Group({style: _Arm(**values) for style, values in group["arms"].items()})
+                       for key, group in payload.items()}
 
     @staticmethod
     def _keys(symbol: str, regime: str) -> list[str]:
