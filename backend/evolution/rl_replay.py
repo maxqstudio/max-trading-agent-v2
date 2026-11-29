@@ -10,10 +10,11 @@ from importlib.metadata import version
 
 from backend.core.models import AccountState, MarketRegime, RLExitAction, Side, TradeSignal
 from backend.engine.exit_policy import ProfitLock, evaluate
-from backend.engine.hitrun_stop import HitRunArm, HitRunPlan, floor_volume, money_per_price, plan_stop
+from backend.engine.hitrun_stop import HitRunArm, HitRunPlan, authorize_plan, floor_volume, money_per_price, plan_stop
 from backend.engine.filters import decide
 from backend.evolution.experience_integrity import FEATURE_SCHEMA, fingerprint, opportunity_id
 from backend.evolution.replay_market import ReplayMarket
+from backend.evolution.replay_metrics import empty_metrics, record_metrics, report_metrics
 from backend.evolution.replay_policies import ReplayPolicies
 from backend.evolution.rl_exit_agent import ExitTransition
 from backend.features.htf import alignment, htf_bias_series, session_of
@@ -24,7 +25,7 @@ from backend.risk.manager import PortfolioRiskManager
 from backend.risk.shields import MarketShields
 from backend.strategies.registry import StrategySuite
 
-REPLAY_VERSION = 2
+REPLAY_VERSION = 3
 
 
 class HistoricalRLReplay:
@@ -58,6 +59,7 @@ class HistoricalRLReplay:
             exploration=exploration, reward={"adverse_increment": .1, "drawdown_increment": .1,
                                            "exposure_per_minute": .001, "invalid_action": .1},
             q_discount=.95, inference="quant strategy + neutral ML sizing p=0.5; no DL/ML/LLM inference",
+            decision_cadence_ms=60000, discount_period_ms=60000,
             account_assumption="independent per-symbol research accounts; no portfolio eligibility claim")
         self.run_id = fingerprint(self.manifest)
         self.suite = StrategySuite.from_config(self.config)
@@ -67,7 +69,7 @@ class HistoricalRLReplay:
 
     def initial_state(self):
         return dict(policy=deepcopy(self.initial_policy), books={}, pending={}, scanned={}, accounts={},
-                    spreads={}, shocks={}, completed=False, counts={}, net_money=0., trades=0)
+                    spreads={}, shocks={}, completed=False, counts={}, net_money=0., trades=0, metrics=empty_metrics())
 
     def run(self, store, *, max_events=None):
         if max_events is not None and max_events < 0:
@@ -87,7 +89,7 @@ class HistoricalRLReplay:
         return dict(run_id=self.run_id, mode=self.mode, completed=state["completed"], cursor=cursor,
                     trades=state["trades"], net_money=state["net_money"], counts=state["counts"],
                     policy_hash=fingerprint(state["policy"]), evidence="INSUFFICIENT_EVIDENCE",
-                    candidate_status="OFFLINE_ONLY", market=self.market.manifest["modes"])
+                    candidate_status="OFFLINE_ONLY", market=self.market.manifest["modes"], **report_metrics(state["metrics"]))
 
     def _shields(self, state):
         shield = MarketShields(self.config.shields)
@@ -128,6 +130,8 @@ class HistoricalRLReplay:
                     account["cooldown"] = now + self.config.risk.consecutive_loss_cooldown_min * 60
                 state["net_money"] += position["net_money"]
                 state["trades"] += 1
+                record_metrics(state["metrics"], net=position["net_money"], pnl_r=position["value_r"],
+                    initial_risk=position["initial_risk_money"], costs=position["total_cost_money"])
         state["books"][symbol] = keep
         bars, end = self.market.closed_bars(event)
         if bars and end != state["scanned"].get(symbol):
@@ -207,16 +211,19 @@ class HistoricalRLReplay:
             AccountState(balance=account["balance"], equity=account["balance"], day_start_equity=account["day_start"]),
             [], spec, event["spread"] / spec.point, .5, pending["weight"], event["start_ms"] // 1000)
         risk_money = abs(entry - decision.adjusted_sl) * money_per_price(spec) * decision.volume + spec.commission_per_lot * decision.volume
-        if not verdict.allowed or not decision.approved or risk_money > account["balance"] * decision.risk_pct_used / 100 + 1e-8:
+        authorized = account["balance"] * decision.risk_pct_used / 100
+        if not verdict.allowed or not decision.approved or risk_money > authorized + 1e-8:
             events.append(dict(kind="BLOCK", symbol=symbol, reason=verdict.reason_code if not verdict.allowed else decision.reason_code if not decision.approved else "ACTUAL_RISK_BUDGET"))
             return
         base = dict(symbol=symbol, side=sig.side.value, strategy=sig.strategy_id, regime=sig.regime.value,
             opportunity=pending["opportunity"], entry=entry, sl=decision.adjusted_sl, tp=decision.adjusted_tp,
             risk=abs(entry - decision.adjusted_sl), initial_risk_money=risk_money, initial_volume=decision.volume,
+            authorized_risk_money=authorized,
             volume=decision.volume, open_ms=event["start_ms"], state_ms=event["start_ms"], context=pending["context"],
             entry_spread=event["spread"], entry_cost_recorded=False,
             realized=0., value_r=0., peak=0., adverse=0., partial=False, at_be=False,
-            action="HOLD", eligible=["HOLD", "EXIT_NOW"], state=policies.exit.encode_state(0, 0, sig.regime, False),
+            action="HOLD", action_pending=False, eligible=["HOLD", "EXIT_NOW"],
+            state=policies.exit.encode_state(0, 0, sig.regime, False),
             style="normal", account_role=pending["selected_style"] == "normal")
         positions = [base]
         h = self.config.paper.hit_run
@@ -227,19 +234,26 @@ class HistoricalRLReplay:
                 min_net_profit=h.min_net_profit, max_loss_mult=h.max_loss_mult, sl_min_spread_mult=h.sl_min_spread_mult, arm=arm)
             if not h.own_stop:
                 plan = HitRunPlan(decision.adjusted_sl, decision.volume, base["risk"], risk_money, arm)
+            cap = min(authorized, max(h.max_loss_mult, 0.) * max(h.min_net_profit, .01)) if h.own_stop else authorized
+            if plan:
+                plan = authorize_plan(plan, side=sig.side, entry=entry, spec=spec,
+                                      commission_per_lot=spec.commission_per_lot, authorized_risk_money=cap)
             if plan:
                 positions.append({**deepcopy(base), "style": "hitrun", "arm": arm.key,
                     "account_role": pending["selected_style"] == "hitrun" and arm.key == pending["selected_arm"],
                     "default_arm": arm == default, "sl": plan.sl, "risk": plan.risk_dist,
+                    "authorized_risk_money": cap,
                     "volume": plan.volume, "initial_volume": plan.volume,
-                    "initial_risk_money": plan.volume * (plan.risk_dist * money_per_price(spec) + spec.commission_per_lot)})
+                    "initial_risk_money": plan.max_loss})
         if not any(p["account_role"] for p in positions):
             events.append(dict(kind="BLOCK", symbol=symbol, reason="SELECTED_HITRUN_PLAN_UNSAFE"))
             return
         state["books"].setdefault(symbol, []).extend(positions)
+        reference = next(p for p in positions if p["account_role"])
         events.append(dict(kind="OPEN", opportunity=pending["opportunity"], time_ms=event["start_ms"],
-                           decision_ms=pending["decision_ms"], symbol=symbol, volume=decision.volume,
-                           initial_risk_money=risk_money))
+                           decision_ms=pending["decision_ms"], symbol=symbol, volume=reference["initial_volume"],
+                           initial_risk_money=reference["initial_risk_money"],
+                           authorized_risk_money=reference["authorized_risk_money"], style=reference["style"]))
 
     def _net(self, p, price, volume):
         spec = self.specs[p["symbol"]]
@@ -259,7 +273,8 @@ class HistoricalRLReplay:
         # An existing stop gets priority over a newly requested action after a gap.
         if stopped_at_open:
             reason, exit_price = "STOP_GAP", opening
-        elif p["style"] == "normal":
+        elif p["style"] == "normal" and p.get("action_pending", False):
+            p["action_pending"] = False
             action = RLExitAction(p["action"])
             if action == RLExitAction.EXIT_NOW:
                 reason, exit_price = "RL_EXIT", opening
@@ -324,29 +339,41 @@ class HistoricalRLReplay:
         if half < spec.volume_min or p["volume"] - half < spec.volume_min:
             allowed = tuple(a for a in allowed if a != RLExitAction.PARTIAL_50)
         next_state = None if terminal else policies.exit.encode_state(raw_r, int(held), regime, False)
+        # Report incurred friction once; reward uses changes in net liquidation value.
+        entry_cost = 0. if p["entry_cost_recorded"] else (
+            ((p["entry_spread"] if sign == 1 else 0) + self.slippage * spec.point)
+            * money_per_price(spec) + spec.commission_per_lot / 2) * p["initial_volume"]
+        closed_volume = previous_volume - p["volume"] + (p["volume"] if terminal else 0)
+        exit_cost = (((event["spread"] if sign == -1 else 0) + self.slippage * spec.point)
+                     * money_per_price(spec) + spec.commission_per_lot / 2) * closed_volume
+        p["total_cost_money"] = p.get("total_cost_money", 0.) + entry_cost + exit_cost
         if p["style"] == "normal":
-            # Report incurred friction once; reward uses changes in net liquidation value.
-            entry_cost = 0. if p["entry_cost_recorded"] else (
-                ((p["entry_spread"] if sign == 1 else 0) + self.slippage * spec.point)
-                * money_per_price(spec) + spec.commission_per_lot / 2) * p["initial_volume"]
-            closed_volume = previous_volume - p["volume"] + (p["volume"] if terminal else 0)
-            exit_cost = (((event["spread"] if sign == -1 else 0) + self.slippage * spec.point)
-                         * money_per_price(spec) + spec.commission_per_lot / 2) * closed_volume
             cost_r = (entry_cost + exit_cost) / p["initial_risk_money"]
-            transition = ExitTransition(p["state"], RLExitAction(p["action"]), reward, next_state, terminal,
-                tuple(RLExitAction(a) for a in p["eligible"]), () if terminal else allowed, regime,
-                p["state_ms"], event["time_ms"], cost_r)
-            if self.mode == "TRAIN":
-                policies.exit.update_transition(transition, discount=self.manifest["q_discount"])
-            events.append(dict(kind="TRANSITION", opportunity=p["opportunity"], symbol=p["symbol"],
-                transition=asdict(transition), net_value_r=current_r, invalid_execution=invalid))
-            if not terminal:
+            p["q_reward"] = p.get("q_reward", 0.) + reward
+            p["q_cost"] = p.get("q_cost", 0.) + cost_r
+            p["q_invalid"] = p.get("q_invalid", False) or invalid
+            source_ms = p.get("rl_time_ms", p["open_ms"])
+            elapsed_ms = event["time_ms"] - source_ms
+            decision_due = elapsed_ms >= self.manifest["decision_cadence_ms"]
+            if terminal or decision_due:
+                transition = ExitTransition(p["state"], RLExitAction(p["action"]), p["q_reward"], next_state, terminal,
+                    tuple(RLExitAction(a) for a in p["eligible"]), () if terminal else allowed, regime,
+                    source_ms, event["time_ms"], p["q_cost"])
+                if self.mode == "TRAIN":
+                    policies.exit.update_transition(transition, discount=self.manifest["q_discount"],
+                                                    discount_period_ms=self.manifest["discount_period_ms"])
+                effective = 0. if terminal else self.manifest["q_discount"] ** (elapsed_ms / self.manifest["discount_period_ms"])
+                events.append(dict(kind="TRANSITION", opportunity=p["opportunity"], symbol=p["symbol"],
+                    transition=asdict(transition), net_value_r=current_r, invalid_execution=p["q_invalid"],
+                    effective_discount=effective, elapsed_ms=elapsed_ms))
+                p.update(q_reward=0., q_cost=0., q_invalid=False, rl_time_ms=event["time_ms"])
+            if not terminal and decision_due:
                 action = policies.exit.select_action(raw_r, int(held), regime, False, p["at_be"], p["partial"])
                 if action not in allowed:
                     action = RLExitAction.HOLD
                 if self.mode == "TRAIN" and self.config.ai.rl_exit_enabled and policies.bandit.rng.random() < self.exploration:
                     action = allowed[int(policies.bandit.rng.integers(len(allowed)))]
-                p.update(action=action.value, eligible=[a.value for a in allowed], state=next_state)
+                p.update(action=action.value, action_pending=True, eligible=[a.value for a in allowed], state=next_state)
                 _, new_sl = evaluate(ProfitLock(self.config.exits.be_at_r, self.config.exits.be_offset_r,
                     self.config.exits.trail_start_r, self.config.exits.trail_dist_r),
                     side=Side(p["side"]), entry=p["entry"], risk=p["risk"], price=close, peak_r=peak, sl=p["sl"],
@@ -368,5 +395,7 @@ class HistoricalRLReplay:
                         policies.styles.record("hitrun", p["symbol"], regime.value, current_r)
             events.append(dict(kind="CLOSE", opportunity=p["opportunity"], symbol=p["symbol"], style=p["style"],
                                arm=p.get("arm"), net_money=mark, net_r=current_r, reason=reason,
+                               initial_risk_money=p["initial_risk_money"], transaction_costs=p["total_cost_money"],
+                               authorized_risk_money=p["authorized_risk_money"],
                                account_role=p["account_role"], time_ms=event["time_ms"]))
         return terminal

@@ -146,15 +146,20 @@ class RLExitAgent:
             or (a == RLExitAction.TIGHT_TRAIL and r < self.trail_trigger_r)
             or (a == RLExitAction.PARTIAL_50 and (r < self.trail_trigger_r or partial))))
 
-    def update_transition(self, transition: ExitTransition, discount: float = .95) -> None:
+    def update_transition(self, transition: ExitTransition, discount: float = .95, *,
+                          discount_period_ms: int | None = None) -> None:
         """Bellman update from an observed step; terminal outcomes never bootstrap."""
         if not 0 <= discount < 1:
             raise ValueError("Discount must be in [0, 1)")
+        if discount_period_ms is not None and (not math.isfinite(discount_period_ms) or discount_period_ms <= 0):
+            raise ValueError("Discount period must be finite and positive")
         q = self.q_table.setdefault(transition.state, {a.value: 0.0 for a in ACTIONS})
         target = transition.reward
         if not transition.terminal:
             following = self.q_table.get(transition.next_state, {})
-            target += discount * max(following.get(a.value, 0.0) for a in transition.next_eligible)
+            elapsed = transition.next_time_ms - transition.time_ms
+            effective = discount if discount_period_ms is None else discount ** (elapsed / discount_period_ms)
+            target += effective * max(following.get(a.value, 0.0) for a in transition.next_eligible)
         old = q.get(transition.action.value, 0.0)
         q[transition.action.value] = round(old + self.alpha * (target - old), 8)
 

@@ -5,7 +5,8 @@ from backend.evolution.rl_exit_agent import ExitTransition, RLExitAgent
 from backend.engine.exit_selector import ExitStyleSelector
 
 
-def scenario(seed=42, mode="TRAIN", baseline=None, ticks=None, tail_jump=0, news=(), volume_min=None, exploration=.1):
+def scenario(seed=42, mode="TRAIN", baseline=None, ticks=None, tail_jump=0, news=(), volume_min=None,
+             exploration=.1, configure=None, spec_updates=None, slippage_points=2.):
     from backend.core.config import TradingConfig
     from backend.core.models import Bar, Side, TradeSignal
     from backend.risk.manager import DEFAULT_SPECS
@@ -13,6 +14,8 @@ def scenario(seed=42, mode="TRAIN", baseline=None, ticks=None, tail_jump=0, news
 
     cfg = TradingConfig()
     cfg.exits.be_at_r = .5
+    if configure:
+        configure(cfg)
     bars = [Bar(symbol="XAUUSD", timestamp=1736150400 + i * 60, open=2000 + i * .05,
                 high=2000.2 + i * .05, low=1999.8 + i * .05, close=2000.05 + i * .05,
                 spread_points=2) for i in range(110)]
@@ -21,8 +24,11 @@ def scenario(seed=42, mode="TRAIN", baseline=None, ticks=None, tail_jump=0, news
     spec = DEFAULT_SPECS["XAUUSD"].model_copy(deep=True)
     if volume_min is not None:
         spec.volume_min = volume_min
+    if spec_updates:
+        spec = spec.model_copy(update=spec_updates)
     engine = HistoricalRLReplay(cfg, {"XAUUSD": bars}, {"XAUUSD": spec},
-                                seed=seed, mode=mode, baseline=baseline, ticks=ticks, news_events=news, exploration=exploration)
+                                seed=seed, mode=mode, baseline=baseline, ticks=ticks, news_events=news,
+                                exploration=exploration, slippage_points=slippage_points)
     def controlled_signal(symbol, known_bars, snapshot, regime, context=None):
         price = known_bars[-1].close
         return [TradeSignal(symbol=symbol, strategy_id="micro_breakout", side=Side.BUY,

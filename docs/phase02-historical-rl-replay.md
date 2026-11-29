@@ -75,3 +75,49 @@ Final commit, test totals, CI URLs and any later limitations are recorded on the
 - Owner approval is required before any Phase 02 merge. Research artifacts do not authorize trading or promotion. Full portfolio simulation and broader promotion eligibility remain subsequent phases.
 
 Files: `backend/evolution/{replay_market,replay_policies,replay_store,rl_replay,rl_exit_agent}.py`, `backend/engine/exit_selector.py`, `scripts/replay_rl.py`, `tests/test_rl_replay.py`, README, the smoke evidence JSON and this report. No historical experiences, active snapshots or online learning state are deleted or reset.
+
+
+## Final hardening after technical review of 5d6f357
+
+### Proven findings and scope
+
+- **PROVEN temporal bias:** identical controlled flat prices over three minutes produced 3 Q updates at M1 cadence and 1,800 updates at 100 ms cadence. A discount of .95 per transition had an e-fold horizon of about 19.50 transitions: 19.50 minutes for M1 versus 1.95 seconds at 10 Hz. Repeated Q updates also changed effective adaptation speed and consumed extra exploration draws without additional decision time.
+- **NOT PROVEN exposure-coefficient bias:** the existing .001 exposure penalty already integrated elapsed minutes. This coefficient is unchanged. New tests verify total exposure penalty and aggregate costs on equivalent flat/monotonic paths with different observation frequencies.
+- **PROVEN rounded-stop risk error:** with entry 2000.004, a rounded BUY stop can make the plan report $3.90 estimated risk while actual rounded-stop risk is about $4.02, above its $4 individual hitrun cap. Normal-authorized-risk overflow was not established for valid standard plans bounded by an already authorized normal position; explicit authorization is nevertheless enforced again on every final plan.
+
+### Implementation
+
+Replay version **3** uses a 60,000 ms policy decision cadence. Normal RL actions and profit-lock revisions are chosen at decision boundaries; an action is applied once at the next observation, not on every tick. Hard SL/TP checks, risk/time exits and hitrun take checks still observe every supplied quote. Rewards, incurred costs and invalid-action flags accumulate until a decision boundary or an early terminal flush. Accumulators, pending-action flags and the decision clock are part of each transactional checkpoint.
+
+The replay explicitly passes a 60,000 ms discount period to the existing Bellman API: `gamma_effective = .95 ** (elapsed_ms / 60000)`. Missing observations do not manufacture additional decisions; long intervals use their actual elapsed discount. Terminal transitions do not bootstrap. The .95 base discount has a half-life of about 13.51 minutes and an e-fold horizon of about 19.50 minutes in either observation mode. The standalone API preserves legacy per-transition semantics unless an elapsed-time period is supplied. Existing online summary learning is unchanged.
+
+Fixed cadence is not a promise that all tick and OHLC executions coincide. The controlled-frequency tests avoid execution-trigger differences to isolate learning time. Real intrabar paths, stop/target ordering, first available quote after a decision, gaps, and missing observations can produce different fills and outcomes. More observed excursions are real information; they are not erased to force equality with a candle path.
+
+The shared pure `plan_stop` builder now prices the rounded SL first. `authorize_plan` uses decimal budget/volume arithmetic and floors to the broker step, includes estimated commission, validates side, positive stop distance, stop level, price tick grid, min/max volume and available budget. If minimum volume cannot fit, the plan is rejected. Replay revalidates every counterfactual and selected hitrun plan against the individual authorization and, for own-stop plans, the tighter hitrun money cap. With `own_stop=false`, the copied normal plan is also revalidated. Risk metadata is recomputed from the final SL/volume. This changes sizing safety logic, not active learner state; no deployment or promotion was performed.
+
+Reward coefficients, initial capital, strategies, seed, source bar hashes, training window (24 Nov 2026 07:00–11:00 UTC), and validation window (25 Nov 2026 07:00–11:00 UTC) remain fixed. Version-2 artifacts and the original negative [smoke evidence](phase02-smoke-evidence.json) are preserved. Unsupported old artifact versions are retained rather than silently resumed under new temporal semantics.
+
+### Benchmark evidence: closed reference trades only
+
+[Hardening evidence JSON](phase02-hardening-evidence.json) includes both metrics reconstructed from the retained version-2 ledger and the fresh version-3 run. P&L, counts and the metrics below remain the same on this M1 validation slice after the correctness fixes.
+
+| Metric | Frozen baseline | Frozen candidate |
+|---|---:|---:|
+| Net simulated P&L | -$364.85 | -$356.45 |
+| Expectancy, net R per trade | -0.773893 | -0.832992 |
+| Average P&L per trade | -$33.168182 | -$35.645000 |
+| Closed reference trades | 11 | 10 |
+| Sum of initial risk on closed trades | $469.52 | $427.68 |
+| Mean initial risk per trade | $42.683636 | $42.768000 |
+| Maximum individual initial risk | $44.52 | $44.52 |
+| Estimated transaction costs | $57.34 | $50.86 |
+
+Initial risk includes stop-distance risk and estimated commission; the sum is not concurrent portfolio exposure or guaranteed maximum loss. Transaction costs are estimated commission plus incurred spread and slippage, counted once. Counterfactual outcomes do not enter these totals. No risk-adjusted superiority follows from the candidate losing less aggregate money with fewer trades: its mean R and cash P&L per trade are worse in this sample. Profitability remains **INSUFFICIENT_EVIDENCE**.
+
+### Verification and acceptance
+
+- All original 230 tests retained; full local suite **324 PASS** and frontend production build PASS. Final head CI results and commit reference are recorded on PR #36.
+- New tests cover flat/monotonic equivalent-price paths at 100 ms versus 60 s sampling; fixed update counts/Q values/RNG usage; discount intervals 0/1/30/60/120 s; terminal exposure flush before a minute; invalid periods; tick restart between cadence boundaries with pending reward; selected/counterfactual hitrun authorization with/without own stop; BUY/SELL, volume steps .01/.03, min lots .01/.5, high commission, small/large budgets; and the exact commission-inclusive minimum-lot boundary.
+- Source data and active learning state are not mutated. Old snapshots/artifacts are retained. The pure shared sizing helper is covered by existing hitrun and bridge regression tests; no real-money switch or policy activation is introduced.
+- MQL source is unchanged by this hardening; previously recorded compilation evidence is not broker runtime verification. Real historical tick execution, actual broker runtime and physical power-loss recovery remain NOT VERIFIED.
+- Technical implementation is ready for independent review. PR #36 remains unmerged pending Owner authorization. Phase 03 must wait for technical acceptance and authorized merge.
