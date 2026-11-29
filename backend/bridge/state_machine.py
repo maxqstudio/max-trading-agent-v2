@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 
 from backend.core.models import (
+    BrokerClose,
     LivePosition,
     MarketRegime,
     OrderAck,
@@ -29,6 +30,7 @@ class PendingOrderRecord:
     bandit_weight: float = 0.25
     spread_at_entry: float = 0.0
     dispatched_at_ms: int = 0
+    entry_features: list[float] = field(default_factory=list)
     exit_style: str = ""  # "normal" or "hitrun", decided at entry
     time_stop_bars: int = 0  # Hit & Run time stop (M1 bars, 0 = off)
     tp_stages: list[float] = field(default_factory=list)  # staged targets before the TP
@@ -62,9 +64,12 @@ class TrackedPositionMeta:
     last_sl_request: float = 0.0  # last SL we asked MT5 for (avoids re-sending every sync)
     last_rl_action: RLExitAction = RLExitAction.HOLD
     rl_trace: list[str] = field(default_factory=lambda: ["HOLD"])
+    entry_features: list[float] = field(default_factory=list)
     exit_style: str = ""  # "" = opened before exit styles were fixed at entry
     time_stop_bars: int = 0
     tp_stages: list[float] = field(default_factory=list)
+    position_id: int = 0
+    initial_volume: float = 0.0
 
 
 class IdempotentOrderStateMachine:
@@ -132,6 +137,7 @@ class IdempotentOrderStateMachine:
         exit_style: str = "",
         time_stop_bars: int = 0,
         tp_stages: list[float] | None = None,
+        entry_features: list[float] | None = None,
     ) -> bool:
         """Idempotently enqueue an order command. Returns False if duplicate ID or inflight open exists."""
         if cmd.client_order_id in self._seen_ids:
@@ -149,6 +155,7 @@ class IdempotentOrderStateMachine:
 
         self._orders[cmd.client_order_id] = PendingOrderRecord(
             command=cmd,
+            entry_features=list(entry_features or []),
             status=OrderStatus.PENDING_DISPATCH,
             strategy_id=strategy_id or cmd.strategy_id,
             regime=regime,
@@ -225,6 +232,8 @@ class IdempotentOrderStateMachine:
                     exit_style=rec.exit_style,
                     time_stop_bars=rec.time_stop_bars,
                     tp_stages=list(rec.tp_stages),
+                    entry_features=list(rec.entry_features),
+                    initial_volume=rec.command.volume,
                 )
             processed.append(ack)
         return processed
@@ -235,17 +244,34 @@ class IdempotentOrderStateMachine:
         specs: dict[str, SymbolSpec],
         active_version: str,
         now_sec: int,
+        broker_closes: list[BrokerClose] | None = None,
     ) -> tuple[list[LivePosition], list[TradeRecord]]:
         """Reconcile MT5 authoritative open positions; return enriched LivePositions & newly closed TradeRecords."""
         live_by_ticket: dict[int, LivePosition] = {p.ticket: p for p in mt5_positions}
         enriched: list[LivePosition] = []
         closed_trades: list[TradeRecord] = []
 
+        live_by_id = {pos.position_id: pos for pos in mt5_positions if pos.position_id}
+        for ticket, meta in list(self.active_positions.items()):
+            current = live_by_id.get(meta.position_id)
+            if current is not None and current.ticket != ticket:
+                meta.ticket = current.ticket
+                self.active_positions[current.ticket] = self.active_positions.pop(ticket)
+                self._last_mt5_positions.pop(ticket, None)
+
+        reported_closes = {close.position_id: close for close in broker_closes or []}
         # 1. Detect positions that disappeared from MT5 (closed via SL/TP/Manual)
         for tk in list(self.active_positions.keys()):
             if tk not in live_by_ticket:
-                meta = self.active_positions.pop(tk)
-                prev_pos = self._last_mt5_positions.pop(tk, None)
+                meta = self.active_positions[tk]
+                if not meta.position_id:
+                    meta.position_id = tk
+                broker_close = reported_closes.get(meta.position_id)
+                if broker_closes is not None and broker_close is None:
+                    continue
+                prev_pos = self._last_mt5_positions.get(tk)
+                if broker_close is None:
+                    self.mark_close_persisted(tk)
                 exit_px = prev_pos.current_price if prev_pos else meta.entry_price
                 pnl_money = prev_pos.profit if prev_pos else 0.0
                 if meta.side == Side.BUY:
@@ -254,9 +280,26 @@ class IdempotentOrderStateMachine:
                     pnl_r = (meta.entry_price - exit_px) / max(meta.initial_risk_price, 1e-9)
 
                 exit_reason = "TP" if pnl_r > 0.75 else ("TRAIL_BE" if meta.already_at_be and pnl_r >= -0.05 else "SL")
+                spec = specs.get(meta.symbol)
+                open_time = meta.open_time
+                if broker_close is not None:
+                    open_time = broker_close.open_time or open_time
+                    exit_px = broker_close.exit_price
+                    pnl_money = broker_close.pnl_money
+                    exit_reason = broker_close.exit_reason
+                    signed_move = exit_px - meta.entry_price if meta.side == Side.BUY else meta.entry_price - exit_px
+                    pnl_r = signed_move / meta.initial_risk_price
+                    if spec and spec.tick_size > 0:
+                        volume = meta.initial_volume or meta.volume
+                        risk_money = meta.initial_risk_price * (spec.tick_value / spec.tick_size) * volume
+                        if risk_money > 0:
+                            pnl_r = pnl_money / risk_money
                 closed_trades.append(
                     TradeRecord(
                         ticket=tk,
+                        trade_id=f"MT5-{meta.position_id}-{open_time}",
+                        entry_features=meta.entry_features,
+                        broker_verified=broker_close is not None,
                         is_shadow=False,
                         version_id=active_version,
                         symbol=meta.symbol,
@@ -268,15 +311,15 @@ class IdempotentOrderStateMachine:
                         exit_price=exit_px,
                         sl_price=meta.sl,
                         tp_price=meta.tp,
-                        open_time=meta.open_time,
-                        close_time=now_sec,
+                        open_time=open_time,
+                        close_time=broker_close.close_time if broker_close else now_sec,
                         pnl_money=round(pnl_money, 2),
                         pnl_r=round(pnl_r, 4),
                         mae_r=round(meta.mae_r, 4),
                         mfe_r=round(meta.mfe_r, 4),
                         spread_at_entry=meta.spread_at_entry,
                         slippage_points=meta.slippage_points,
-                        commission=meta.commission,
+                        commission=broker_close.commission if broker_close else meta.commission,
                         ml_confidence=meta.ml_confidence,
                         dl_confidence=meta.dl_confidence,
                         bandit_weight=meta.bandit_weight,
@@ -309,9 +352,12 @@ class IdempotentOrderStateMachine:
                     dl_confidence=rec.dl_confidence if rec else pos.dl_confidence,
                     bandit_weight=rec.bandit_weight if rec else 0.25,
                     spread_at_entry=rec.spread_at_entry if rec else 0.0,
+                    entry_features=list(rec.entry_features) if rec else [],
+                    initial_volume=pos.volume,
                 )
                 self.active_positions[tk] = meta
 
+            meta.position_id = pos.position_id or meta.position_id or tk
             cur_r = (
                 (pos.current_price - meta.entry_price) / meta.initial_risk_price
                 if meta.side == Side.BUY
@@ -337,3 +383,7 @@ class IdempotentOrderStateMachine:
             enriched.append(pos)
 
         return enriched, closed_trades
+
+    def mark_close_persisted(self, ticket: int) -> None:
+        self.active_positions.pop(ticket, None)
+        self._last_mt5_positions.pop(ticket, None)

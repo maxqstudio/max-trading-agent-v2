@@ -138,10 +138,7 @@ class TelegramControlBot:
                 return f"Promoted {snap.version_id} (config + DL/ML) to Active Champion!"
             return "No active Challenger awaiting promotion."
         if cmd == "/reject":
-            ok = self.orch.gate.reject_active_challenger("Rejected via Telegram")
-            if ok:
-                self.orch.shadow_dl_net = None
-                self.orch.shadow_ml_labeler = None
+            ok = await self.orch.reject_active_challenger("Rejected via Telegram")
             return "Challenger rejected." if ok else "No active Challenger to reject."
         if cmd == "/rollback":
             snaps = self.orch.gate.snapshots

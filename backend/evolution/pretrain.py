@@ -1,13 +1,7 @@
-"""Offline historical DL (1D-CNN) & ML (Calibrated Meta-Labeler) pre-training & Scientist OOS Audit.
-
-Strictly trains and audits Pillar 1 (SequenceConvNet) and Pillar 2 (CalibratedMetaLabeler) on real
-historical M1 bars using purged walk-forward splits and exponential time-decay weighting.
-Never touches RL learners (Bandit, RL Exit, ExitStyleSelector, HitRunTuner, FilterLearner) or paper books.
-"""
+"""Training Ground bar import and Scientist audit reporting."""
 
 from __future__ import annotations
 
-import copy
 import csv
 import math
 import re
@@ -20,20 +14,10 @@ import numpy as np
 from sklearn.metrics import brier_score_loss
 
 from backend.core.config import TradingConfig
-from backend.core.models import BacktestMetrics, Bar, SymbolSpec, TradeRecord
-from backend.evolution.backtester import CausalBacktester
+from backend.core.models import BacktestMetrics, Bar, TradeRecord
 from backend.evolution.meta_labeler import CalibratedMetaLabeler
-from backend.evolution.monte_carlo import run_monte_carlo_stress
-from backend.evolution.optimizer import (
-    PurgedWalkForwardOptimizer,
-    _multiscale_indices,
-    _pick_dl,
-    _pick_ml,
-    compute_timestamp_recency_weights,
-)
+from backend.evolution.optimizer import WFOResult
 from backend.evolution.sequence_net import SequenceConvNet
-from backend.features.dataset import build_dl_training_dataset
-from backend.risk.manager import DEFAULT_SPECS
 
 
 @dataclass(slots=True)
@@ -41,27 +25,6 @@ class CSVImportResult:
     symbol: str
     bars: list[Bar]
     skipped_rows: int
-
-
-@dataclass(slots=True)
-class DLData:
-    x: np.ndarray
-    y_dir: np.ndarray
-    y_vol: np.ndarray
-    timestamps: np.ndarray
-    sample_weight: np.ndarray | None = None
-
-
-@dataclass(slots=True)
-class PretrainRunResult:
-    audit: dict[str, Any]
-    markdown_report: str
-    selected_dl: SequenceConvNet | None
-    selected_ml: CalibratedMetaLabeler | None
-    new_dl: SequenceConvNet
-    new_ml: CalibratedMetaLabeler
-    dl_saved: bool
-    ml_saved: bool
 
 
 def normalize_symbol_from_filename(path: str | Path) -> str:
@@ -202,60 +165,6 @@ def parse_mt5_csv(path: str | Path, server_offset_sec: int = 0) -> CSVImportResu
     source = Path(path)
     text = source.read_text(encoding="utf-8-sig", errors="replace")
     return parse_mt5_csv_text(source, text, server_offset_sec=server_offset_sec)
-
-
-def _dl_dataset(
-    bars_by_symbol: dict[str, list[Bar]],
-    config: TradingConfig,
-    specs: dict[str, SymbolSpec],
-    *,
-    weighted: bool,
-) -> DLData | None:
-    xs_all: list[np.ndarray] = []
-    yd_all: list[np.ndarray] = []
-    yv_all: list[np.ndarray] = []
-    ts_all: list[np.ndarray] = []
-    seq_len = config.ai.dl_seq_len
-    for symbol, bars in bars_by_symbol.items():
-        spec = specs.get(symbol, DEFAULT_SPECS.get(symbol, DEFAULT_SPECS["XAUUSD"]))
-        xs, yd, yv = build_dl_training_dataset(bars, seq_len=seq_len, horizon=8, point=spec.point)
-        if len(xs) == 0:
-            continue
-        start_bar = seq_len + 16
-        timestamps = np.asarray([bar.timestamp for bar in bars[start_bar : start_bar + len(xs)]], dtype=np.int64)
-        if weighted and len(xs) > 3600:
-            keep = _multiscale_indices(len(xs), recent_keep=2400, max_total=3600)
-            xs, yd, yv, timestamps = xs[keep], yd[keep], yv[keep], timestamps[keep]
-        xs_all.append(xs)
-        yd_all.append(yd)
-        yv_all.append(yv)
-        ts_all.append(timestamps)
-    if not xs_all:
-        return None
-
-    x = np.concatenate(xs_all, axis=0)
-    y_dir = np.concatenate(yd_all, axis=0)
-    y_vol = np.concatenate(yv_all, axis=0)
-    timestamps = np.concatenate(ts_all, axis=0)
-    order = np.argsort(timestamps, kind="stable")
-    x, y_dir, y_vol, timestamps = x[order], y_dir[order], y_vol[order], timestamps[order]
-    sample_weight = None
-    if weighted:
-        sample_weight = compute_timestamp_recency_weights(
-            timestamps,
-            half_life_days=config.evolution.recency_half_life_days,
-        )
-    return DLData(x=x, y_dir=y_dir, y_vol=y_vol, timestamps=timestamps, sample_weight=sample_weight)
-
-
-def _sort_ml_samples(
-    trades: Sequence[TradeRecord], x: np.ndarray, y: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    if len(x) == 0 or len(trades) != len(x):
-        return x, y, np.empty((0,), dtype=np.int64)
-    timestamps = np.asarray([trade.open_time for trade in trades], dtype=np.int64)
-    order = np.argsort(timestamps, kind="stable")
-    return x[order], y[order], timestamps[order]
 
 
 def _brier_and_accuracy(
@@ -564,137 +473,39 @@ def format_audit_markdown(audit: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_pretrain_audit(
+def build_training_audit(
     *,
+    result: WFOResult,
     bars_by_symbol: dict[str, list[Bar]],
     config: TradingConfig,
-    specs: dict[str, SymbolSpec] | None = None,
-    champion_dl: SequenceConvNet | None = None,
-    champion_ml: CalibratedMetaLabeler | None = None,
-    server_offset_sec: int = 0,
-    window_bars: int | None = None,
-    dry_run: bool = False,
-    force: bool = False,
-    snapshots_dir: str | Path | None = None,
-    seed: int = 42,
-) -> PretrainRunResult:
-    """Train DL (1D-CNN) + Calibrated ML Meta-Labeler with purged OOS gating and return structured audit."""
-    sym_specs = specs or DEFAULT_SPECS
-    eff_window = int(window_bars or config.evolution.train_window_bars)
-    optimizer = PurgedWalkForwardOptimizer(seed=seed)
-    optimizer.backtester.server_offset_sec = server_offset_sec
-    train_bars, oos_bars = optimizer._split_bars_purged(bars_by_symbol, train_ratio=0.65, embargo_bars=12)
-
-    warm_start = champion_dl is not None and champion_dl.trained
-    new_dl = copy.deepcopy(champion_dl) if (warm_start and champion_dl is not None) else SequenceConvNet(seed=int(optimizer.rng.integers(1, 10000)))
-
-    dl_train_summary: dict[str, float] = {"train_loss": 0.0, "val_loss": 0.0, "val_acc": 0.0}
-    train_dl = _dl_dataset(train_bars, config, sym_specs, weighted=True)
-    oos_dl = _dl_dataset(oos_bars, config, sym_specs, weighted=False)
-    oos_dl_tuple = (oos_dl.x, oos_dl.y_dir, oos_dl.y_vol) if oos_dl is not None else None
-    if train_dl is not None and len(train_dl.x) >= config.ai.dl_min_train_samples:
-        lr = config.ai.dl_lr * (config.evolution.dl_finetune_lr_mult if warm_start else 1.0)
-        dl_train_summary = new_dl.fit(
-            train_dl.x,
-            train_dl.y_dir,
-            train_dl.y_vol,
-            epochs=config.ai.dl_epochs,
-            lr=lr,
-            sample_weight=train_dl.sample_weight,
-        )
-    selected_dl, dl_decision = _pick_dl(
-        champion_dl,
-        new_dl,
-        oos_dl_tuple,
-        warm_start,
-        min_oos_gain=config.evolution.dl_min_oos_gain,
-    )
-    dl_candidate_oos = new_dl.evaluate(*oos_dl_tuple) if oos_dl_tuple is not None else None
-    dl_champion_oos = champion_dl.evaluate(*oos_dl_tuple) if champion_dl is not None and oos_dl_tuple is not None else None
-
-    _, train_trades, (mx, my) = optimizer.backtester.run(
-        train_bars,
-        config,
-        specs=sym_specs,
-        dl_net=selected_dl,
-        ml_labeler=None,
-        collect_meta_samples=True,
-    )
-    mx, my, ml_train_timestamps = _sort_ml_samples(train_trades, mx, my)
-    ml_sample_weight = (
-        compute_timestamp_recency_weights(
-            ml_train_timestamps,
-            half_life_days=config.evolution.recency_half_life_days,
-        )
-        if len(ml_train_timestamps)
-        else None
-    )
-    new_ml = CalibratedMetaLabeler()
-    new_ml.fit_purged_walk_forward(mx, my, sample_weight=ml_sample_weight)
-    ml_train_brier: float | None = None
-    if new_ml.trained and len(mx):
-        train_probs = new_ml.predict_proba_batch(mx)
-        ml_train_brier = round(float(brier_score_loss(my, train_probs)), 5)
-
-    _, oos_setup_trades, (ox, oy) = optimizer.backtester.run(
-        oos_bars,
-        config,
-        specs=sym_specs,
-        dl_net=selected_dl,
-        ml_labeler=None,
-        collect_meta_samples=True,
-    )
-    ox, oy, _ = _sort_ml_samples(oos_setup_trades, ox, oy)
-    if new_ml.trained:
-        new_ml.feature_importances = []
-        if len(ox) >= 8:
-            new_ml._compute_feature_importances(ox, oy)
+    champion_dl: SequenceConvNet,
+    champion_ml: CalibratedMetaLabeler,
+    server_offset_sec: int,
+    window_bars: int,
+    dry_run: bool,
+    challenger_status: str | None,
+) -> dict[str, Any]:
+    """Render model-selection diagnostics and the separate Champion Gate holdout."""
+    dl_data = result.oos_dl_data
+    new_dl, new_ml = result.candidate_dl, result.candidate_ml
+    dl_candidate_oos = new_dl.evaluate(*dl_data) if new_dl and dl_data is not None else None
+    dl_champion_oos = champion_dl.evaluate(*dl_data) if dl_data is not None else None
+    ox, oy = result.oos_ml_data if result.oos_ml_data is not None else (np.empty((0, 0)), np.empty(0))
     ml_candidate_brier, ml_candidate_acc, ml_probs = _brier_and_accuracy(new_ml, ox, oy)
     ml_champion_brier, _, _ = _brier_and_accuracy(champion_ml, ox, oy)
     calibration_rows, calibration_error = _calibration_curve(ml_probs, oy)
-    selected_ml, ml_decision = _pick_ml(
-        champion_ml,
-        new_ml,
-        ox,
-        oy,
-        min_oos_gain=config.evolution.ml_min_oos_gain,
-    )
+    dl_train_summary = result.dl_train_summary
+    ml_train_brier = result.train_ml_brier
+    dl_decision, ml_decision = result.dl_decision, result.ml_decision
+    metrics, oos_trades = result.challenger_oos, result.oos_trades
+    eff_window = window_bars
 
-    metrics, oos_trades, _ = optimizer.backtester.run(
-        oos_bars,
-        config,
-        specs=sym_specs,
-        dl_net=selected_dl if selected_dl and selected_dl.trained else None,
-        ml_labeler=selected_ml if selected_ml and selected_ml.trained else None,
-    )
-    mc = run_monte_carlo_stress(
-        [trade.pnl_r for trade in oos_trades],
-        risk_per_trade_pct=config.risk.risk_per_trade_pct,
-        iterations=config.evolution.monte_carlo_iterations,
-    )
-    metrics.mc_p95_dd_pct = mc.p95_max_dd_pct
-    metrics.mc_ruin_prob = mc.ruin_probability
-
-    dl_save_action = "not saved (dry-run)" if dry_run else "not saved (gate kept champion)"
-    ml_save_action = "not saved (dry-run)" if dry_run else "not saved (gate kept champion)"
-    dl_saved = False
-    ml_saved = False
-    if not dry_run and snapshots_dir is not None:
-        snap_path = Path(snapshots_dir)
-        if new_dl.trained and (dl_decision.get("adopted") or force):
-            new_dl.save(snap_path / "dl_champion.npz")
-            dl_saved = True
-            selected_dl = new_dl
-            dl_save_action = "saved candidate" if dl_decision.get("adopted") else "forced save despite OOS gate"
-        elif not new_dl.trained:
-            dl_save_action = "not saved (candidate was not trained)"
-        if new_ml.trained and (ml_decision.get("adopted") or force):
-            new_ml.save(snap_path / "ml_champion.pkl")
-            ml_saved = True
-            selected_ml = new_ml
-            ml_save_action = "saved candidate" if ml_decision.get("adopted") else "forced save despite OOS gate"
-        elif not new_ml.trained:
-            ml_save_action = "not saved (candidate was not trained)"
+    def save_action(decision: dict) -> str:
+        if dry_run:
+            return "audit only"
+        if decision.get("adopted") and challenger_status == "SHADOWING":
+            return "staged in Shadow Arena"
+        return "held by Champion Gate" if decision.get("adopted") else "kept Champion model"
 
     warnings = diagnose_overfitting(
         bars_by_symbol,
@@ -725,43 +536,44 @@ def run_pretrain_audit(
             }
         )
 
-    mode_label = f"{'DRY RUN' if dry_run else 'TRAIN / SAVE GATED'}{' + FORCE' if force else ''}"
+    mode_label = "DRY RUN" if dry_run else "TRAIN / CHAMPION GATE"
     audit: dict[str, Any] = {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "window_bars": eff_window,
         "server_offset_sec": int(server_offset_sec),
         "dry_run": bool(dry_run),
-        "force": bool(force),
+        "force": False,
+        "challenger_status": challenger_status,
         "mode_label": mode_label,
         "coverage": coverage_rows,
         "dl": {
-            "warm_start": warm_start,
+            "warm_start": False,
             "train_loss": dl_train_summary.get("train_loss"),
             "val_loss": dl_train_summary.get("val_loss"),
             "val_acc": dl_train_summary.get("val_acc"),
             "candidate_oos": dl_candidate_oos,
             "champion_oos": dl_champion_oos,
             "adopted": bool(dl_decision.get("adopted")),
-            "status": "ADOPTED" if dl_decision.get("adopted") else "KEPT",
+            "status": "CANDIDATE" if dl_decision.get("adopted") else "KEPT",
             "reason": str(dl_decision.get("reason", "no candidate decision")),
-            "save_action": dl_save_action,
-            "saved": dl_saved,
+            "save_action": save_action(dl_decision),
+            "saved": False,
         },
         "ml": {
-            "train_setups": int(len(mx)),
+            "train_setups": result.ml_train_summary.get("eligible_samples", 0),
             "oos_setups": int(len(oy)),
             "train_brier": ml_train_brier,
             "candidate_brier": round(ml_candidate_brier, 5) if ml_candidate_brier is not None else None,
             "champion_brier": round(ml_champion_brier, 5) if ml_champion_brier is not None else None,
             "candidate_acc": round(ml_candidate_acc, 4) if ml_candidate_acc is not None else None,
             "adopted": bool(ml_decision.get("adopted")),
-            "status": "ADOPTED" if ml_decision.get("adopted") else "KEPT",
+            "status": "CANDIDATE" if ml_decision.get("adopted") else "KEPT",
             "reason": str(ml_decision.get("reason", "no candidate decision")),
-            "save_action": ml_save_action,
-            "saved": ml_saved,
+            "save_action": save_action(ml_decision),
+            "saved": False,
             "calibration_curve": calibration_rows,
             "ece": calibration_error,
-            "feature_importances": (new_ml.feature_importances[:8] if new_ml.trained else []),
+            "feature_importances": (new_ml.feature_importances[:8] if new_ml and new_ml.trained else []),
         },
         "oos_backtest": {
             "total_trades": metrics.total_trades,
@@ -778,16 +590,5 @@ def run_pretrain_audit(
         },
         "warnings": warnings,
     }
-    markdown_report = format_audit_markdown(audit)
-    audit["markdown_report"] = markdown_report
-
-    return PretrainRunResult(
-        audit=audit,
-        markdown_report=markdown_report,
-        selected_dl=selected_dl,
-        selected_ml=selected_ml,
-        new_dl=new_dl,
-        new_ml=new_ml,
-        dl_saved=dl_saved,
-        ml_saved=ml_saved,
-    )
+    audit["markdown_report"] = format_audit_markdown(audit)
+    return audit

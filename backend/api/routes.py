@@ -131,7 +131,7 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
         equity_curve = await orchestrator.db.list_equity_curve(limit=120)
         return {
             "running": orchestrator.evolution_running,
-            "auto_promote": orchestrator.config.app.auto_promote_challenger,
+            "auto_promote": False,
             "active_snapshot": orchestrator.gate.active_snapshot.model_dump(mode="json"),
             "active_challenger": (
                 orchestrator.gate.active_challenger.model_dump(mode="json")
@@ -166,11 +166,9 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
 
     @api.post("/evolution/reject")
     async def reject_challenger() -> dict[str, Any]:
-        ok = orchestrator.gate.reject_active_challenger("Rejected from Quant Cockpit Dashboard")
+        ok = await orchestrator.reject_active_challenger("Rejected from Quant Cockpit Dashboard")
         if not ok:
             raise HTTPException(status_code=400, detail="No active Challenger to reject")
-        orchestrator.shadow_dl_net = None
-        orchestrator.shadow_ml_labeler = None
         return {"rejected": True}
 
     @api.post("/evolution/rollback")
@@ -271,8 +269,8 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
             updated_cfg.shields.news_blackout_enabled = req.news_blackout_enabled
         if req.friday_flatten_enabled is not None:
             updated_cfg.shields.friday_flatten_enabled = req.friday_flatten_enabled
-        if req.auto_promote_challenger is not None:
-            updated_cfg.app.auto_promote_challenger = req.auto_promote_challenger
+        if req.auto_promote_challenger:
+            raise HTTPException(status_code=400, detail="Champion promotion requires operator approval")
 
         orchestrator.apply_active_config(updated_cfg)
         orchestrator.gate.active_config = updated_cfg

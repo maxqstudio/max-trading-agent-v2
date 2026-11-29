@@ -4,7 +4,7 @@
 //| Zero-DLL Local HTTP/JSON Bridge + Independent Hard Risk Guard    |
 //+------------------------------------------------------------------+
 #property copyright "Max Trading Agent v2"
-#property version   "2.21"
+#property version   "2.22"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -378,6 +378,60 @@ string BuildCalendarJson() {
 //+------------------------------------------------------------------+
 //| Build BridgeSyncRequest JSON Payload                             |
 //+------------------------------------------------------------------+
+ulong g_pendingCloseIds[];
+
+string BuildBrokerClosesJson(const long serverOffset) {
+   string items = "\"broker_closes\":[";
+   bool first = true;
+   for(int i = 0; i < ArraySize(g_pendingCloseIds); i++) {
+      ulong id = g_pendingCloseIds[i];
+      if(!HistorySelectByPosition(id)) continue;
+      bool owned = false;
+      double openVolume = 0.0, closeVolume = 0.0, exitValue = 0.0;
+      double pnl = 0.0, commission = 0.0;
+      long openTime = 0, closeTime = 0;
+      string reason = "BROKER_CLOSE";
+      int total = HistoryDealsTotal();
+      for(int d = 0; d < total; d++) {
+         ulong deal = HistoryDealGetTicket(d);
+         if(deal == 0) continue;
+         long type = HistoryDealGetInteger(deal, DEAL_TYPE);
+         if(type != DEAL_TYPE_BUY && type != DEAL_TYPE_SELL) continue;
+         long entry = HistoryDealGetInteger(deal, DEAL_ENTRY);
+         double volume = HistoryDealGetDouble(deal, DEAL_VOLUME);
+         double cost = HistoryDealGetDouble(deal, DEAL_COMMISSION) + HistoryDealGetDouble(deal, DEAL_FEE);
+         commission += cost;
+         pnl += HistoryDealGetDouble(deal, DEAL_PROFIT) + HistoryDealGetDouble(deal, DEAL_SWAP) + cost;
+         if(entry == DEAL_ENTRY_IN) {
+            long stamp = HistoryDealGetInteger(deal, DEAL_TIME_MSC);
+            if(openTime == 0 || stamp < openTime) openTime = stamp;
+            openVolume += volume;
+            if(HistoryDealGetInteger(deal, DEAL_MAGIC) == (long)MagicNumber) owned = true;
+         } else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY) {
+            closeVolume += volume;
+            exitValue += volume * HistoryDealGetDouble(deal, DEAL_PRICE);
+            long stamp = HistoryDealGetInteger(deal, DEAL_TIME_MSC);
+            if(stamp >= closeTime) {
+               closeTime = stamp;
+               long why = HistoryDealGetInteger(deal, DEAL_REASON);
+               reason = (why == DEAL_REASON_TP) ? "TP" : (why == DEAL_REASON_SL ? "SL" : "BROKER_CLOSE");
+            }
+         }
+      }
+      if(!owned || openTime <= 0 || closeTime < openTime || closeVolume <= 0.0 || MathAbs(openVolume - closeVolume) > 0.00001) continue;
+      if(!first) items += ",";
+      first = false;
+      items += "{\"position_id\":" + IntegerToString((long)id) +
+               ",\"open_time\":" + IntegerToString(openTime / 1000 - serverOffset) +
+               ",\"close_time\":" + IntegerToString(closeTime / 1000 - serverOffset) +
+               ",\"exit_price\":" + DoubleToString(exitValue / closeVolume, 8) +
+               ",\"pnl_money\":" + DoubleToString(pnl, 8) +
+               ",\"commission\":" + DoubleToString(commission, 8) +
+               ",\"exit_reason\":\"" + reason + "\"}";
+   }
+   return items + "],";
+}
+
 string BuildSyncJson() {
    double bal   = AccountInfoDouble(ACCOUNT_BALANCE);
    double eq    = AccountInfoDouble(ACCOUNT_EQUITY);
@@ -408,9 +462,10 @@ string BuildSyncJson() {
    j += "\"hard_max_positions\":" + IntegerToString(HardMaxPositions) + ",";
    j += "\"heartbeat_timeout_sec\":" + IntegerToString(HeartbeatTimeoutSec) + ",";
    j += "\"order_ttl_ms\":" + IntegerToString(DefaultOrderTTLMs) + ",";
-   j += "\"ea_version\":\"2.2.1\",\"synced\":true},";
+   j += "\"ea_version\":\"2.2.2\",\"synced\":true},";
    j += "\"server_utc_offset_sec\":" + IntegerToString(ServerUtcOffsetSec()) + ",";
    j += BuildCalendarJson();
+   j += BuildBrokerClosesJson(ServerUtcOffsetSec());
 
    // Ticks
    j += "\"ticks\":[";
@@ -546,6 +601,7 @@ string BuildSyncJson() {
       if(!firstPos) j += ",";
       firstPos = false;
       j += "{\"ticket\":" + IntegerToString((long)tk) +
+           ",\"position_id\":" + IntegerToString(PositionGetInteger(POSITION_IDENTIFIER)) +
            ",\"client_order_id\":\"" + EscapeJson(PositionGetString(POSITION_COMMENT)) + "\"" +
            ",\"symbol\":\"" + logSym + "\"" +
            ",\"side\":\"" + pside + "\"" +
@@ -556,7 +612,7 @@ string BuildSyncJson() {
            ",\"tp\":" + DoubleToString(PositionGetDouble(POSITION_TP), digs) +
            ",\"profit\":" + DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) +
            ",\"swap\":" + DoubleToString(PositionGetDouble(POSITION_SWAP), 2) +
-           ",\"open_time\":" + IntegerToString((long)PositionGetInteger(POSITION_TIME)) + "}";
+           ",\"open_time\":" + IntegerToString(PositionGetInteger(POSITION_TIME) - ServerUtcOffsetSec()) + "}";
    }
    j += "],";
 
@@ -583,6 +639,25 @@ string BuildSyncJson() {
 //| Parse & Dispatch Commands Array from Response JSON               |
 //+------------------------------------------------------------------+
 void ProcessResponse(const string resp) {
+   ArrayResize(g_pendingCloseIds, 0);
+   string key = "\"pending_close_ids\":[";
+   int start = StringFind(resp, key);
+   if(start >= 0) {
+      start += StringLen(key);
+      int end = StringFind(resp, "]", start);
+      if(end > start) {
+         string ids[];
+         int count = StringSplit(StringSubstr(resp, start, end - start), ',', ids);
+         for(int i = 0; i < count; i++) {
+            long id = StringToInteger(ids[i]);
+            if(id <= 0) continue;
+            int n = ArraySize(g_pendingCloseIds);
+            ArrayResize(g_pendingCloseIds, n + 1);
+            g_pendingCloseIds[n] = (ulong)id;
+         }
+      }
+   }
+
    int cmdStart = StringFind(resp, "\"commands\":[");
    if(cmdStart < 0) return;
    int pos = cmdStart + StringLen("\"commands\":[");
@@ -719,7 +794,7 @@ int OnInit() {
    g_dayStartDate        = TimeGMT();
    g_lastPythonHeartbeat = TimeGMT();
    EventSetMillisecondTimer(SyncIntervalMs);
-   Print("MaxTradingBridge v2.21 initialized. Bridge URL: ", BridgeUrl);
+   Print("MaxTradingBridge v2.22 initialized. Bridge URL: ", BridgeUrl);
    return(INIT_SUCCEEDED);
 }
 
@@ -749,7 +824,7 @@ void OnTimer() {
       g_lastPythonHeartbeat = TimeGMT();
       if(!g_connected) {
          Print("MaxTradingBridge: CONNECTED to robot (", BridgeUrl, ")");
-         Comment("MaxTradingBridge v2.21 | CONNECTED to robot | ", ArraySize(g_logical), " symbols");
+         Comment("MaxTradingBridge v2.22 | CONNECTED to robot | ", ArraySize(g_logical), " symbols");
       }
       g_connected = true;
       string respStr = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
@@ -759,7 +834,7 @@ void OnTimer() {
       if(g_connected || code != g_lastSyncCode || TimeGMT() - g_lastErrorPrint >= 10) {
          string hint = SyncErrorHint(code, err);
          Print("MaxTradingBridge: sync GAGAL (http=", code, ", err=", err, "). ", hint);
-         Comment("MaxTradingBridge v2.21 | NOT CONNECTED (http=", code, ", err=", err, ")\n", hint);
+         Comment("MaxTradingBridge v2.22 | NOT CONNECTED (http=", code, ", err=", err, ")\n", hint);
          g_lastErrorPrint = TimeGMT();
       }
       g_connected = false;

@@ -3,9 +3,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import uvicorn
+from threadpoolctl import threadpool_limits
 
 from backend.api.routes import create_app
 from backend.bridge.simulator import SimulatedMT5Bridge
@@ -21,6 +25,10 @@ def build_runtime(sim_mode: bool = False, config_path: str = "config/default.yam
     env = EnvSettings()
     if sim_mode:
         config.app.trading_mode = TradingMode.SIMULATOR
+        db_file = Path(config.app.database_path)
+        config.app.database_path = str(db_file.with_stem(f"{db_file.stem}-simulator"))
+        snapshots = Path(config.app.snapshots_dir)
+        config.app.snapshots_dir = str(snapshots.with_name(f"{snapshots.name}-simulator"))
     db = Database(config.app.database_path)
     orchestrator = TradingOrchestrator(config=config, env=env, db=db)
     tg = TelegramControlBot(env.telegram_bot_token, env.telegram_chat_id, orchestrator)
@@ -34,6 +42,13 @@ def build_runtime(sim_mode: bool = False, config_path: str = "config/default.yam
         await db.connect()
         await orchestrator.initialize_from_storage()
         tg.start()
+        worker = ProcessPoolExecutor(
+            max_workers=1,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=threadpool_limits,
+            initargs=(1,),
+        )
+        orchestrator.training_executor = worker
 
         bg_tasks: list[asyncio.Task] = []
 
@@ -75,8 +90,14 @@ def build_runtime(sim_mode: bool = False, config_path: str = "config/default.yam
         try:
             yield
         finally:
-            for t in bg_tasks:
-                t.cancel()
+            for task in bg_tasks:
+                task.cancel()
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await orchestrator.stop_background_tasks()
+            if hasattr(worker, "terminate_workers"):
+                worker.terminate_workers()
+            else:
+                worker.shutdown(wait=False, cancel_futures=True)
             await tg.stop()
             await db.close()
 

@@ -573,6 +573,12 @@ async def test_shadow_challenger_respects_ai_supervisor_brief_and_p0_filters(tmp
             confidence=0.80,
             reason="sweep",
         )
+        from backend.core.models import BacktestMetrics
+        from backend.strategies.registry import StrategySuite
+
+        strong = BacktestMetrics(total_trades=40, profit_factor=1.6, expectancy_r=0.3)
+        orch.gate.submit_candidate(cfg, [], strong, BacktestMetrics())
+        orch.shadow_suite = StrategySuite.from_config(cfg)
         orch.shadow_suite.scan_all = lambda *a, **kw: [sig_buy]
         dl = DLPrediction(prob_up=0.70, prob_down=0.15, prob_flat=0.15, vol_expansion=0.5, trained=True)
 
@@ -779,6 +785,7 @@ def test_p0_cannot_promote_shadowing_challenger_before_pending_approval():
         gate.record_shadow_trade(
             TradeRecord(
                 is_shadow=True,
+                version_id=cand.version_id,
                 symbol="XAUUSD",
                 strategy_id="ema_vwap_pullback",
                 regime=MarketRegime.TRENDING_BULL,
