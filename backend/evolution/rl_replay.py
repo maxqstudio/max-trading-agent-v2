@@ -192,6 +192,11 @@ class HistoricalRLReplay:
                 signal.side.value, bars[-1].timestamp), weight=weights.get(signal.strategy_id, .25),
             context=context, selected_style=style, selected_arm=arm.key)
 
+    def _entry_context(self, state, event):
+        account = state["accounts"][event["symbol"]]
+        return AccountState(balance=account["balance"], equity=account["balance"],
+                            day_start_equity=account["day_start"]), []
+
     def _open(self, state, pending, event, shield, policies, events):
         symbol, spec = event["symbol"], self.specs[event["symbol"]]
         if event["start_ms"] < pending["decision_ms"]:
@@ -207,11 +212,12 @@ class HistoricalRLReplay:
         risk.consecutive_losses, risk.cooldown_until_ts = account["losses"], account["cooldown"]
         verdict = shield.evaluate(symbol, event["spread"] / spec.point,
                                   datetime.fromtimestamp(event["start_ms"] / 1000, timezone.utc))
+        risk_account, open_positions = self._entry_context(state, event)
         decision = risk.evaluate_entry(sig.model_copy(update={"entry_price": entry}),
-            AccountState(balance=account["balance"], equity=account["balance"], day_start_equity=account["day_start"]),
-            [], spec, event["spread"] / spec.point, .5, pending["weight"], event["start_ms"] // 1000)
+            risk_account, open_positions, spec, event["spread"] / spec.point,
+            .5, pending["weight"], event["start_ms"] // 1000)
         risk_money = abs(entry - decision.adjusted_sl) * money_per_price(spec) * decision.volume + spec.commission_per_lot * decision.volume
-        authorized = account["balance"] * decision.risk_pct_used / 100
+        authorized = risk_account.equity * decision.risk_pct_used / 100
         if not verdict.allowed or not decision.approved or risk_money > authorized + 1e-8:
             events.append(dict(kind="BLOCK", symbol=symbol, reason=verdict.reason_code if not verdict.allowed else decision.reason_code if not decision.approved else "ACTUAL_RISK_BUDGET"))
             return
@@ -354,7 +360,7 @@ class HistoricalRLReplay:
             p["q_invalid"] = p.get("q_invalid", False) or invalid
             source_ms = p.get("rl_time_ms", p["open_ms"])
             elapsed_ms = event["time_ms"] - source_ms
-            decision_due = elapsed_ms >= self.manifest["decision_cadence_ms"]
+            decision_due = elapsed_ms >= self.manifest["decision_cadence_ms"] and not event.get("defer_policy_decision", False)
             if terminal or decision_due:
                 transition = ExitTransition(p["state"], RLExitAction(p["action"]), p["q_reward"], next_state, terminal,
                     tuple(RLExitAction(a) for a in p["eligible"]), () if terminal else allowed, regime,
