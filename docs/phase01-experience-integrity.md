@@ -40,7 +40,7 @@ Synthetic integrity checks (not profitability benchmarks):
 
 Regression coverage: retries/restarts, replay history retention, related sources/books, configurable weighting and source mass cap, recency and distribution diagnostics, frozen entry attribution, future outcomes and incompatible schemas, nonfinite inputs, empty datasets, deterministic dry runs, repeated legacy migration, atomic journal/experience failure rollback, and very old history decay. Existing simulator E2E, promotion, rollback, safety and bridge tests are retained.
 
-Verification results and immutable commit/CI references are recorded in the PR. Frontend production build passed. MQL5 source/protocol is unchanged; MQL compilation and actual broker runtime verification for this phase are NOT VERIFIED.
+Verification results and immutable commit/CI references are recorded in the PR. Frontend production build passed. MQL5 source/protocol is unchanged. Compiled an isolated temporary copy with installed MetaEditor64: PASS, 0 errors and 0 warnings (3426 ms). The copy was not installed or attached to a terminal. Actual broker runtime verification is NOT VERIFIED; no terminal process was running.
 
 ## Limits and risks
 
