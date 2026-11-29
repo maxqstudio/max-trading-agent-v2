@@ -84,3 +84,5 @@ Run Training Ground or Evolution from the dashboard to stage eligible candidates
 ## Offline historical RL research
 
 Phase 02 provides deterministic historical replay into isolated candidate bandit, exit-Q, exit-style, hitrun and filter policies. Use `scripts/replay_rl.py` with a read-only source database, explicit UTC period and separate artifact database. It supports checkpoint/resume and frozen later-period baseline/candidate comparisons. Artifacts cannot activate a Champion or authorize broker orders. See [Phase 02 usage, evidence and limitations](docs/phase02-historical-rl-replay.md).
+
+Phase 03 adds `scripts/backtest_portfolio.py` for chronological shared-account research with concurrent position/pending risk, explicit margin assumptions, execution costs and correlated day/session stress. It reuses Phase 02 execution logic and supports legacy/independent-account comparisons. Supply an explicit research margin profile; the example is not broker-certified. The active dashboard/optimizer backtester is unchanged. See [portfolio usage, negative evidence and integration limitations](docs/phase03-portfolio-backtester.md).

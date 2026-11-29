@@ -1,0 +1,519 @@
+{
+  "comparison": {
+    "baseline": {
+      "portfolio": {
+        "run_id": "a5bfc1c2140fbe41b6d12d9fa7bdd58b3eceac17297085535db26ce009bf65dd",
+        "mode": "VALIDATION",
+        "completed": true,
+        "cursor": 241,
+        "trades": 10,
+        "net_money": -311.58799999998496,
+        "counts": {
+          "BLOCK": 267,
+          "CLOSE": 140,
+          "EQUITY": 241,
+          "OPEN": 10,
+          "RESERVE": 10,
+          "TRANSITION": 50
+        },
+        "policy_hash": "135cb0326c5cb9556dbd868864080571bb06eca1a59af6cfd98448fd252e741e",
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "candidate_status": "OFFLINE_ONLY",
+        "market": {
+          "EURUSD": "M1_OHLC_STOP_FIRST",
+          "GBPUSD": "M1_OHLC_STOP_FIRST",
+          "USDJPY": "M1_OHLC_STOP_FIRST",
+          "XAUUSD": "M1_OHLC_STOP_FIRST"
+        },
+        "expectancy_r": -0.727175170123333,
+        "average_pnl_per_trade": -31.158799999998497,
+        "initial_risk_exposure": {
+          "total": 425.29999999999745,
+          "average": 42.529999999999745,
+          "maximum_individual": 44.51999999999542,
+          "basis": "initial risk of closed reference trades; not concurrent portfolio exposure"
+        },
+        "transaction_costs": {
+          "total": 45.64000000000001,
+          "average": 4.564000000000001,
+          "basis": "estimated commission plus incurred spread/slippage on closed reference trades"
+        },
+        "metric_basis": "closed reference trades only",
+        "balance": 9688.412000000011,
+        "equity": 9688.412000000011,
+        "margin": 0.0,
+        "free_margin": 9688.412000000011,
+        "open_risk": 0.0,
+        "killed": false,
+        "max_floating_dd_pct": 3.1158799999998883,
+        "max_realized_dd_pct": 3.1158799999998883,
+        "max_margin": 890.0,
+        "max_concurrent_positions": 2,
+        "max_open_risk_pct": 0.8799794088521526
+      },
+      "block_stress": {
+        "iterations": 1000,
+        "block": "day",
+        "block_length": 2,
+        "block_count": 1,
+        "minimum_block_trades": 10,
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "assumptions": "fixed cash outcomes; contiguous market blocks retain cross-symbol clusters; no price-path or policy rerun",
+        "p95_max_dd_pct": 3.115879999999852,
+        "median_return_pct": -3.1158799999998488,
+        "ruin_probability": 0.0
+      },
+      "cost_stress": {
+        "iterations": 1000,
+        "block": "day",
+        "block_length": 2,
+        "block_count": 1,
+        "minimum_block_trades": 10,
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "assumptions": "fixed cash outcomes; contiguous market blocks retain cross-symbol clusters; no price-path or policy rerun",
+        "p95_max_dd_pct": 3.572279999999846,
+        "median_return_pct": -3.57227999999985,
+        "ruin_probability": 0.0
+      },
+      "elapsed_seconds": 4.370472300000074,
+      "block_reasons": {
+        "COST_TO_RISK_GATE": 40,
+        "LOSS_COOLDOWN": 98,
+        "SPREAD_ATR_GATE": 6,
+        "USD_CORRELATION_CAP": 4,
+        "DAILY_DD_LOCKOUT": 119
+      },
+      "phase02_independent_accounts": {
+        "run_id": "c706775151c319ef9ea1e698d2873e5720335945bf2665fc9e439895559018c3",
+        "mode": "VALIDATION",
+        "completed": true,
+        "cursor": 960,
+        "trades": 11,
+        "net_money": -364.8499999999656,
+        "counts": {
+          "BLOCK": 264,
+          "CLOSE": 154,
+          "OPEN": 11,
+          "TRANSITION": 56
+        },
+        "policy_hash": "135cb0326c5cb9556dbd868864080571bb06eca1a59af6cfd98448fd252e741e",
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "candidate_status": "OFFLINE_ONLY",
+        "market": {
+          "EURUSD": "M1_OHLC_STOP_FIRST",
+          "GBPUSD": "M1_OHLC_STOP_FIRST",
+          "USDJPY": "M1_OHLC_STOP_FIRST",
+          "XAUUSD": "M1_OHLC_STOP_FIRST"
+        },
+        "expectancy_r": -0.7738932100384212,
+        "average_pnl_per_trade": -33.16818181817869,
+        "initial_risk_exposure": {
+          "total": 469.5199999999883,
+          "average": 42.683636363635294,
+          "maximum_individual": 44.51999999999542,
+          "basis": "initial risk of closed reference trades; not concurrent portfolio exposure"
+        },
+        "transaction_costs": {
+          "total": 57.34000000000001,
+          "average": 5.212727272727274,
+          "basis": "estimated commission plus incurred spread/slippage on closed reference trades"
+        },
+        "metric_basis": "closed reference trades only"
+      },
+      "manifest_summary": {
+        "engine": "portfolio-v1",
+        "market": {
+          "bars": {
+            "EURUSD": "42879f0ab2382f144e6249cb1fe66495ee87225793fd6dcd5c8a44aff33ad170",
+            "GBPUSD": "bc60ae6dfbcc124cd6cb6b9b910ea23092232dcb2dbc4688eaa616f1907a0b81",
+            "USDJPY": "5280918058cb0d61d718fd42d7b86d3486356ec0dc7fb911ca766d55e1e03d96",
+            "XAUUSD": "492cd259d42e83a7ffd135427a194aff6420a45ec9c9342428f7c479d63f405b"
+          },
+          "events_hash": "e4fb251547cdf2a49f885899d831982782c6094ddc7d19d0e3c7b5e046d5ec60",
+          "modes": {
+            "EURUSD": "M1_OHLC_STOP_FIRST",
+            "GBPUSD": "M1_OHLC_STOP_FIRST",
+            "USDJPY": "M1_OHLC_STOP_FIRST",
+            "XAUUSD": "M1_OHLC_STOP_FIRST"
+          },
+          "event_count": 241,
+          "data_start_ms": 1795590000000,
+          "data_end_ms": 1795604400000,
+          "timestamps": "UTC",
+          "ohlc_assumptions": "recorded spread; interval outcomes realized only at close; adverse gaps; stop first; conservative capital release",
+          "chronology": "atomic timestamp: completed intervals; observed quotes; safety; signals/reservations; fills"
+        },
+        "original_bars_hash": "6553d74ced2ec0fa20d0c3865509cd0c60c6dbd0e5a9eb25e7f92e9cea32b41c",
+        "portfolio": {
+          "margin_per_lot": {
+            "XAUUSD": 2000.0,
+            "EURUSD": 1000.0,
+            "GBPUSD": 1000.0,
+            "USDJPY": 1000.0
+          },
+          "max_total_risk_pct": 2.0,
+          "max_margin_fraction": 1.0,
+          "max_quote_age_ms": 90000,
+          "max_drawdown_pct": 10.0,
+          "kill_at_ms": null,
+          "reject_probability": 0.0,
+          "slippage_jitter_points": 0.0,
+          "session_cost_multipliers": {},
+          "swap_cost_per_lot_day": {}
+        },
+        "seed": 42,
+        "runtime": {
+          "python": "3.15.2",
+          "numpy": "2.5.5",
+          "pydantic": "2.14.4"
+        },
+        "specs": {
+          "EURUSD": {
+            "symbol": "EURUSD",
+            "broker_symbol": "EURUSD",
+            "digits": 5,
+            "point": 1e-05,
+            "tick_size": 1e-05,
+            "tick_value": 1.0,
+            "contract_size": 100000.0,
+            "volume_min": 0.01,
+            "volume_max": 100.0,
+            "volume_step": 0.01,
+            "stops_level": 5,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          },
+          "GBPUSD": {
+            "symbol": "GBPUSD",
+            "broker_symbol": "GBPUSD",
+            "digits": 5,
+            "point": 1e-05,
+            "tick_size": 1e-05,
+            "tick_value": 1.0,
+            "contract_size": 100000.0,
+            "volume_min": 0.01,
+            "volume_max": 100.0,
+            "volume_step": 0.01,
+            "stops_level": 8,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          },
+          "USDJPY": {
+            "symbol": "USDJPY",
+            "broker_symbol": "USDJPY",
+            "digits": 3,
+            "point": 0.001,
+            "tick_size": 0.001,
+            "tick_value": 0.66,
+            "contract_size": 100000.0,
+            "volume_min": 0.01,
+            "volume_max": 100.0,
+            "volume_step": 0.01,
+            "stops_level": 8,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          },
+          "XAUUSD": {
+            "symbol": "XAUUSD",
+            "broker_symbol": "XAUUSD",
+            "digits": 2,
+            "point": 0.01,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "contract_size": 100.0,
+            "volume_min": 0.01,
+            "volume_max": 50.0,
+            "volume_step": 0.01,
+            "stops_level": 15,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          }
+        },
+        "inference": "quant strategy + neutral ML sizing p=0.5; no DL/ML/LLM inference",
+        "config_hash": "c9e4e07b35d8f6effe1ce6b4a1042fbf3f9ccedd54551f2bb874e0d70f555c86",
+        "initial_policy_hash": "135cb0326c5cb9556dbd868864080571bb06eca1a59af6cfd98448fd252e741e",
+        "news_hash": "49fefe1ee3247266b9ee2e651ce0bbcc14c80a11b9b2997957614c3f32d41e54"
+      }
+    },
+    "candidate": {
+      "portfolio": {
+        "run_id": "3a34e6d586225240c02dd70f8ce7ceab72152fc80eb2926c2ff89fcf54edcb30",
+        "mode": "VALIDATION",
+        "completed": true,
+        "cursor": 241,
+        "trades": 8,
+        "net_money": -280.58000000000146,
+        "counts": {
+          "BLOCK": 279,
+          "CLOSE": 112,
+          "EQUITY": 241,
+          "OPEN": 8,
+          "RESERVE": 8,
+          "TRANSITION": 32
+        },
+        "policy_hash": "9d8edd334806f2698ce12717f320e67e9f0df263bab3f202dc7d15b435976f1c",
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "candidate_status": "OFFLINE_ONLY",
+        "market": {
+          "EURUSD": "M1_OHLC_STOP_FIRST",
+          "GBPUSD": "M1_OHLC_STOP_FIRST",
+          "USDJPY": "M1_OHLC_STOP_FIRST",
+          "XAUUSD": "M1_OHLC_STOP_FIRST"
+        },
+        "expectancy_r": -0.8221126641189137,
+        "average_pnl_per_trade": -35.07250000000018,
+        "initial_risk_exposure": {
+          "total": 339.49999999999886,
+          "average": 42.43749999999986,
+          "maximum_individual": 44.51999999999542,
+          "basis": "initial risk of closed reference trades; not concurrent portfolio exposure"
+        },
+        "transaction_costs": {
+          "total": 33.54,
+          "average": 4.1925,
+          "basis": "estimated commission plus incurred spread/slippage on closed reference trades"
+        },
+        "metric_basis": "closed reference trades only",
+        "balance": 9719.419999999995,
+        "equity": 9719.419999999995,
+        "margin": 0.0,
+        "free_margin": 9719.419999999995,
+        "open_risk": 0.0,
+        "killed": false,
+        "max_floating_dd_pct": 3.047400000000016,
+        "max_realized_dd_pct": 2.999400000000005,
+        "max_margin": 320.0,
+        "max_concurrent_positions": 1,
+        "max_open_risk_pct": 0.446569181109235
+      },
+      "block_stress": {
+        "iterations": 1000,
+        "block": "day",
+        "block_length": 2,
+        "block_count": 1,
+        "minimum_block_trades": 8,
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "assumptions": "fixed cash outcomes; contiguous market blocks retain cross-symbol clusters; no price-path or policy rerun",
+        "p95_max_dd_pct": 2.9993999999999685,
+        "median_return_pct": -2.805800000000014,
+        "ruin_probability": 0.0
+      },
+      "cost_stress": {
+        "iterations": 1000,
+        "block": "day",
+        "block_length": 2,
+        "block_count": 1,
+        "minimum_block_trades": 8,
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "assumptions": "fixed cash outcomes; contiguous market blocks retain cross-symbol clusters; no price-path or policy rerun",
+        "p95_max_dd_pct": 3.2867999999999666,
+        "median_return_pct": -3.1412000000000107,
+        "ruin_probability": 0.0
+      },
+      "elapsed_seconds": 5.158183500000632,
+      "block_reasons": {
+        "COST_TO_RISK_GATE": 30,
+        "LOSS_COOLDOWN": 100,
+        "SPREAD_ATR_GATE": 7,
+        "DAILY_DD_LOCKOUT": 142
+      },
+      "phase02_independent_accounts": {
+        "run_id": "58e63c88c0941a97c2994600f9852bd73b30331220e48196d7fd7f53c4f8c0a7",
+        "mode": "VALIDATION",
+        "completed": true,
+        "cursor": 960,
+        "trades": 10,
+        "net_money": -356.4499999999798,
+        "counts": {
+          "BLOCK": 267,
+          "CLOSE": 140,
+          "OPEN": 10,
+          "TRANSITION": 54
+        },
+        "policy_hash": "9d8edd334806f2698ce12717f320e67e9f0df263bab3f202dc7d15b435976f1c",
+        "evidence": "INSUFFICIENT_EVIDENCE",
+        "candidate_status": "OFFLINE_ONLY",
+        "market": {
+          "EURUSD": "M1_OHLC_STOP_FIRST",
+          "GBPUSD": "M1_OHLC_STOP_FIRST",
+          "USDJPY": "M1_OHLC_STOP_FIRST",
+          "XAUUSD": "M1_OHLC_STOP_FIRST"
+        },
+        "expectancy_r": -0.832991689010434,
+        "average_pnl_per_trade": -35.64499999999798,
+        "initial_risk_exposure": {
+          "total": 427.6799999999938,
+          "average": 42.76799999999938,
+          "maximum_individual": 44.51999999999542,
+          "basis": "initial risk of closed reference trades; not concurrent portfolio exposure"
+        },
+        "transaction_costs": {
+          "total": 50.86000000000001,
+          "average": 5.086,
+          "basis": "estimated commission plus incurred spread/slippage on closed reference trades"
+        },
+        "metric_basis": "closed reference trades only"
+      },
+      "manifest_summary": {
+        "engine": "portfolio-v1",
+        "market": {
+          "bars": {
+            "EURUSD": "42879f0ab2382f144e6249cb1fe66495ee87225793fd6dcd5c8a44aff33ad170",
+            "GBPUSD": "bc60ae6dfbcc124cd6cb6b9b910ea23092232dcb2dbc4688eaa616f1907a0b81",
+            "USDJPY": "5280918058cb0d61d718fd42d7b86d3486356ec0dc7fb911ca766d55e1e03d96",
+            "XAUUSD": "492cd259d42e83a7ffd135427a194aff6420a45ec9c9342428f7c479d63f405b"
+          },
+          "events_hash": "e4fb251547cdf2a49f885899d831982782c6094ddc7d19d0e3c7b5e046d5ec60",
+          "modes": {
+            "EURUSD": "M1_OHLC_STOP_FIRST",
+            "GBPUSD": "M1_OHLC_STOP_FIRST",
+            "USDJPY": "M1_OHLC_STOP_FIRST",
+            "XAUUSD": "M1_OHLC_STOP_FIRST"
+          },
+          "event_count": 241,
+          "data_start_ms": 1795590000000,
+          "data_end_ms": 1795604400000,
+          "timestamps": "UTC",
+          "ohlc_assumptions": "recorded spread; interval outcomes realized only at close; adverse gaps; stop first; conservative capital release",
+          "chronology": "atomic timestamp: completed intervals; observed quotes; safety; signals/reservations; fills"
+        },
+        "original_bars_hash": "6553d74ced2ec0fa20d0c3865509cd0c60c6dbd0e5a9eb25e7f92e9cea32b41c",
+        "portfolio": {
+          "margin_per_lot": {
+            "XAUUSD": 2000.0,
+            "EURUSD": 1000.0,
+            "GBPUSD": 1000.0,
+            "USDJPY": 1000.0
+          },
+          "max_total_risk_pct": 2.0,
+          "max_margin_fraction": 1.0,
+          "max_quote_age_ms": 90000,
+          "max_drawdown_pct": 10.0,
+          "kill_at_ms": null,
+          "reject_probability": 0.0,
+          "slippage_jitter_points": 0.0,
+          "session_cost_multipliers": {},
+          "swap_cost_per_lot_day": {}
+        },
+        "seed": 42,
+        "runtime": {
+          "python": "3.15.2",
+          "numpy": "2.5.5",
+          "pydantic": "2.14.4"
+        },
+        "specs": {
+          "EURUSD": {
+            "symbol": "EURUSD",
+            "broker_symbol": "EURUSD",
+            "digits": 5,
+            "point": 1e-05,
+            "tick_size": 1e-05,
+            "tick_value": 1.0,
+            "contract_size": 100000.0,
+            "volume_min": 0.01,
+            "volume_max": 100.0,
+            "volume_step": 0.01,
+            "stops_level": 5,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          },
+          "GBPUSD": {
+            "symbol": "GBPUSD",
+            "broker_symbol": "GBPUSD",
+            "digits": 5,
+            "point": 1e-05,
+            "tick_size": 1e-05,
+            "tick_value": 1.0,
+            "contract_size": 100000.0,
+            "volume_min": 0.01,
+            "volume_max": 100.0,
+            "volume_step": 0.01,
+            "stops_level": 8,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          },
+          "USDJPY": {
+            "symbol": "USDJPY",
+            "broker_symbol": "USDJPY",
+            "digits": 3,
+            "point": 0.001,
+            "tick_size": 0.001,
+            "tick_value": 0.66,
+            "contract_size": 100000.0,
+            "volume_min": 0.01,
+            "volume_max": 100.0,
+            "volume_step": 0.01,
+            "stops_level": 8,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          },
+          "XAUUSD": {
+            "symbol": "XAUUSD",
+            "broker_symbol": "XAUUSD",
+            "digits": 2,
+            "point": 0.01,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "contract_size": 100.0,
+            "volume_min": 0.01,
+            "volume_max": 50.0,
+            "volume_step": 0.01,
+            "stops_level": 15,
+            "freeze_level": 0,
+            "filling_mode": "IOC",
+            "commission_per_lot": 7.0
+          }
+        },
+        "inference": "quant strategy + neutral ML sizing p=0.5; no DL/ML/LLM inference",
+        "config_hash": "c9e4e07b35d8f6effe1ce6b4a1042fbf3f9ccedd54551f2bb874e0d70f555c86",
+        "initial_policy_hash": "9d8edd334806f2698ce12717f320e67e9f0df263bab3f202dc7d15b435976f1c",
+        "news_hash": "49fefe1ee3247266b9ee2e651ce0bbcc14c80a11b9b2997957614c3f32d41e54"
+      }
+    }
+  },
+  "legacy": {
+    "metrics": {
+      "total_trades": 21,
+      "win_rate": 0.2381,
+      "profit_factor": 0.2353,
+      "sharpe_ratio": -3.2545,
+      "expectancy_r": -0.5728,
+      "max_drawdown_pct": 5.9398,
+      "net_return_pct": -5.8608,
+      "avg_mae_r": -0.972,
+      "avg_mfe_r": 0.7216,
+      "mc_p95_dd_pct": 0.0,
+      "mc_ruin_prob": 0.0
+    },
+    "net_money": -586.11,
+    "estimated_commission": 33.57,
+    "elapsed_seconds": 1.5798702999991292,
+    "caveat": "Legacy sizing, fixed lifecycle and inference defaults differ; diagnostic comparator, not matched policy ablation"
+  },
+  "evidence": "INSUFFICIENT_EVIDENCE",
+  "promotion_authorized": false,
+  "simulation_only": true,
+  "implementation_commit": "13a52a8",
+  "baseline_main": "80ffb5e5edb437dde23c2a712bfb5783893e1189",
+  "validation_window_utc": [
+    "2026-11-25T07:00:00Z",
+    "2026-11-25T11:00:00Z"
+  ],
+  "bars_per_symbol": 240,
+  "training_policy_run": "99314826df0475aaaa8f8c91eff425c92b72f453d0ed2ff6c06ded174e75d32b",
+  "margin_basis": "explicit static research estimates; not certified broker historical margins",
+  "limitations": [
+    "one market day",
+    "M1 fallback, not actual historical ticks",
+    "neutral ML sizing, no DL/ML/LLM inference",
+    "legacy comparator differs in lifecycle and sizing",
+    "no active optimizer integration"
+  ]
+}
