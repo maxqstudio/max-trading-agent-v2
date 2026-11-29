@@ -337,3 +337,22 @@ def test_observation_density_does_not_enable_candle_entry_before_it_closes(tmp_p
     assert observed and all(timestamp+60 <= 1736150400+35*60 for _, timestamp in observed)
     assert result["margin"] == 0
     assert not engine._positions(store.load(engine.run_id)[2])
+
+
+def test_margin_admission_includes_stressed_exit_slippage(tmp_path):
+    probe = portfolio(symbols=("EURUSD",), assumptions={"slippage_jitter_points": 50.})
+    store = ReplayStore(tmp_path / "estimate.db")
+    probe.run(store, max_events=36)
+    state = store.load(probe.run_id)[2]
+    position = probe._positions(state)[0]
+    equity = probe._totals(state)[0]
+    spec = probe.specs["EURUSD"]
+    extra_exit_cost = (position["exit_slip"] - probe.slippage) * spec.point * spec.tick_value / spec.tick_size * position["volume"]
+    assert extra_exit_cost > 0
+    boundary = (equity + extra_exit_cost / 2) / position["volume"]
+    engine = portfolio(symbols=("EURUSD",), assumptions={"slippage_jitter_points": 50.,
+                       "margin_per_lot": {"EURUSD": boundary}})
+    checked = ReplayStore(tmp_path / "boundary.db")
+    engine.run(checked, max_events=36)
+    assert not engine._positions(checked.load(engine.run_id)[2])
+    assert any(e.get("reason") == "MARGIN" for e in checked.events(engine.run_id))

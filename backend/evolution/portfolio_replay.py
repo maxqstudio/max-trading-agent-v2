@@ -59,7 +59,7 @@ class PortfolioReplay(HistoricalRLReplay):
                     tick.ask = tick.bid + (tick.ask - tick.bid) * mult
         super().__init__(config, bars, specs, **kwargs)
         self.market = PortfolioMarket(self.market.bars, self.specs, kwargs.get("ticks"))
-        self.manifest.update(engine="portfolio-v1", market=self.market.manifest,
+        self.manifest.update(engine="portfolio-v2", market=self.market.manifest,
             original_bars_hash=source_hash,
             portfolio=self.assumptions.model_dump(mode="json"),
             account_assumption="one shared virtual account; explicit static account-currency margin estimates")
@@ -132,6 +132,9 @@ class PortfolioReplay(HistoricalRLReplay):
         selected = next((p for p in added if p["account_role"]), None)
         if selected is None:
             return
+        for p in added:
+            p["settled"] = 0.
+            p["entry_slippage_points"] = p["exit_slip"] = self._slippage(event)
         equity, margin, risk = self._totals(state)
         for other in state["pending"].values():
             reserve = other.get("reservation", {})
@@ -148,9 +151,6 @@ class PortfolioReplay(HistoricalRLReplay):
             del events[start:]
             reject(reason)
             return
-        for p in added:
-            p["settled"] = 0.
-            p["entry_slippage_points"] = p["exit_slip"] = self._slippage(event)
         events[-1].update(margin=margin, portfolio_risk=risk, equity=equity,
             entry=selected["entry"], sl=selected["sl"], tp=selected["tp"], side=selected["side"],
             strategy=selected["strategy"], regime=selected["regime"], policy_hash=fingerprint(state["policy"]))
