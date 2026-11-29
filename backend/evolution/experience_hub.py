@@ -11,7 +11,10 @@ import numpy as np
 from backend.core.models import TradeRecord, utc_now_ms
 from backend.features.dataset import META_FEATURE_NAMES
 from backend.core.config import ExperienceConfig
-from backend.evolution.experience_integrity import FEATURE_SCHEMA, fingerprint, opportunity_id, build_dataset, dataset_arrays
+from backend.evolution.experience_integrity import (
+    FEATURE_SCHEMA, EXPERIENCE_COLUMNS, opportunity_id, build_dataset,
+    dataset_arrays, canonical_outcome, select_training_rows,
+)
 from backend.storage.database import Database
 
 ALL_SOURCES: tuple[str, ...] = ("LIVE", "PAPER", "SHADOW", "BACKTEST")
@@ -64,10 +67,8 @@ class UnifiedExperienceHub:
         provenance.setdefault("execution_spec", None)
         schema = provenance.get("feature_schema", FEATURE_SCHEMA if feat_list else "unknown")
         oid = opportunity_id(trade.symbol, trade.strategy_id, trade.side.value, decision)
-        # Identical retries share an identity even when the caller generated a new trade UUID.
-        eid = fingerprint([src, book, oid, provenance, feat_list, trade.model_dump(exclude={"trade_id"})])
-        return (
-            eid,
+        row = (
+            "",
             src,
             book,
             trade.symbol,
@@ -90,6 +91,8 @@ class UnifiedExperienceHub:
             utc_now_ms(),
             oid, schema, json.dumps(provenance, sort_keys=True, allow_nan=False),
         )
+        canonical = canonical_outcome(dict(zip(EXPERIENCE_COLUMNS, row)))
+        return (canonical["exp_id"], *row[1:])
 
     async def record(
         self,
@@ -167,24 +170,19 @@ class UnifiedExperienceHub:
         persist_snapshot: bool = True,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return chronological features, labels, and weights for outcomes known by train_cut."""
+        if limit <= 0:
+            raise ValueError("Sample limit must be positive")
         if half_life_days <= 0 or not np.isfinite(half_life_days):
             raise ValueError("Half life must be finite and positive")
         rows = []
         for source in ALL_SOURCES:
-            if replay is not None and source == "BACKTEST":
-                continue
-            rows.extend(await self.db.list_experiences(
-                sources=[source], with_features_only=True, train_cut=train_cut, limit=limit))
+            rows.extend(await self._stored_training_rows(source, train_cut, limit))
         if replay is not None:
             trades, features = replay
-            columns = ["exp_id", "source", "book", "symbol", "strategy_id", "regime", "side", "open_time",
-                       "close_time", "pnl_r", "pnl_money", "mae_r", "mfe_r", "spread_points", "ml_confidence",
-                       "dl_confidence", "exit_reason", "features_json", "label", "source_weight", "created_at_ms",
-                       "opportunity_id", "feature_schema", "provenance_json"]
-            replay_rows = [dict(zip(columns, self._to_row(t, source="BACKTEST", book="training_ground", features=f)))
-                           for t, f in zip(trades, features, strict=True) if t.close_time <= train_cut]
-            rows.extend(sorted(replay_rows, key=lambda r: (r["open_time"], r["exp_id"]))[-limit:])
-        rows = list({r["exp_id"]: r for r in rows}.values())
+            rows.extend(dict(zip(EXPERIENCE_COLUMNS, self._to_row(
+                t, source="BACKTEST", book="training_ground", features=f)))
+                for t, f in zip(trades, features, strict=True))
+        rows = await asyncio.to_thread(select_training_rows, rows, cutoff=train_cut, limit=limit)
         payload = await asyncio.to_thread(build_dataset, rows, cutoff=train_cut, half_life=half_life_days,
                                 source_weights=self.config.source_weights,
                                 virtual_cap=self.config.virtual_to_broker_weight_cap,
@@ -195,3 +193,21 @@ class UnifiedExperienceHub:
         if persist_snapshot:
             await self.db.set_kv("last_learning_dataset", self.last_dataset, utc_now_ms())
         return dataset_arrays(payload)
+
+    async def _stored_training_rows(self, source: str, cutoff: int, limit: int) -> list[dict]:
+        unique = {}
+        cursor = None
+        while True:
+            page = await self.db.list_experiences(sources=[source], train_cut=cutoff, limit=500, before=cursor)
+            if not page:
+                break
+            canonical = await asyncio.to_thread(select_training_rows, page, cutoff=cutoff, limit=500)
+            for row in canonical:
+                unique.setdefault(row["exp_id"], row)
+            newest = sorted(unique.values(), key=lambda r: (r["open_time"], r["exp_id"]))[-limit:]
+            unique = {row["exp_id"]: row for row in newest}
+            oldest = page[0]  # list_experiences returns each newest-first SQL page in ascending order.
+            if len(page) < 500 or (len(newest) >= limit and oldest["open_time"] < newest[0]["open_time"]):
+                break
+            cursor = (oldest["open_time"], oldest["exp_id"])
+        return list(unique.values())

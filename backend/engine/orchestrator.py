@@ -2172,7 +2172,8 @@ class TradingOrchestrator:
 
             if reflection is not None:
                 reflection.gate_status = "IN_SHADOW" if candidate_status == "SHADOWING" else "REJECTED"
-                await self.db.save_reflection(reflection)
+                if not dry_run:
+                    await self.db.save_reflection(reflection)
             result = {
                 "status": "completed",
                 "challenger_status": candidate_status,
@@ -2196,7 +2197,8 @@ class TradingOrchestrator:
                 audit["train_cut_utc"] = cutoff
                 audit["learning_dataset"] = self.experiences.last_dataset
                 if persist_audit:
-                    await self.db.set_kv("last_research_audit", audit, utc_now_ms())
+                    if not dry_run:
+                        await self.db.set_kv("last_research_audit", audit, utc_now_ms())
                     self.last_research_audit = audit
                 result["audit"] = audit
             if candidate is not None:

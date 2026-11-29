@@ -17,6 +17,51 @@ def fingerprint(value: Any) -> str:
 
 FEATURE_SCHEMA = "meta-v1:" + fingerprint(META_FEATURE_NAMES)[:16]
 
+EXPERIENCE_COLUMNS = (
+    "exp_id", "source", "book", "symbol", "strategy_id", "regime", "side", "open_time",
+    "close_time", "pnl_r", "pnl_money", "mae_r", "mfe_r", "spread_points", "ml_confidence",
+    "dl_confidence", "exit_reason", "features_json", "label", "source_weight", "created_at_ms",
+    "opportunity_id", "feature_schema", "provenance_json",
+)
+
+
+def canonical_outcome(row: dict) -> dict:
+    """Normalize learning identity, retaining run provenance separately in storage."""
+    result = dict(row)
+    provenance = json.loads(result["provenance_json"])
+    if result["source"] == "BACKTEST":
+        for key in ("dataset_hash", "replay_run_id", "replay_window", "replay_run"):
+            provenance.pop(key, None)
+        if "config_snapshot" in provenance:
+            # Training windows, trust weights and local runtime paths do not define a replay policy.
+            policy = {k: v for k, v in provenance["config_snapshot"].items()
+                      if k not in ("app", "evolution", "experiences")}
+            provenance["config_snapshot"] = policy
+            provenance["config_hash"] = fingerprint(policy)
+    result["provenance_json"] = json.dumps(provenance, sort_keys=True, allow_nan=False)
+    identity = {k: v for k, v in result.items() if k not in ("exp_id", "created_at_ms", "source_weight")}
+    result["exp_id"] = fingerprint(identity)
+    # These describe ingestion, not a learning outcome; archive retains the originals.
+    result.pop("created_at_ms", None)
+    result.pop("source_weight", None)
+    return result
+
+
+def select_training_rows(rows: list[dict], *, cutoff: int, limit: int) -> list[dict]:
+    """Deduplicate before per-source limits, including rows stored with older identities."""
+    unique = {}
+    for row in rows:
+        if 0 < row["open_time"] <= row["close_time"] <= cutoff:
+            canonical = canonical_outcome(row)
+            unique.setdefault(canonical["exp_id"], canonical)
+    selected = []
+    by_source = defaultdict(list)
+    for row in unique.values():
+        by_source[row["source"]].append(row)
+    for source_rows in by_source.values():
+        selected.extend(sorted(source_rows, key=lambda r: (r["open_time"], r["exp_id"]))[-limit:])
+    return selected
+
 
 def opportunity_id(symbol: str, strategy: str, side: str, decision_time_utc: int) -> str:
     # M1 decision time is the closed signal candle, not the later broker fill time.
@@ -59,12 +104,17 @@ def build_dataset(rows: list[dict], *, cutoff: int, half_life: float, source_wei
         groups[row["opportunity_id"]].append(i)
     weights = np.zeros(len(eligible))
     for indices in groups.values():
-        trust = np.array([source_weights[eligible[i][0]["source"]] for i in indices])
-        # All counterfactual outcomes collectively spend one opportunity's trust budget.
-        budget = float(trust.max())
-        for i, share in zip(indices, trust / max(float(trust.sum()), 1e-12)):
-            age = max(0, cutoff - eligible[i][0]["open_time"]) / 86400
-            weights[i] = budget * share * 0.5 ** (age / half_life)
+        sources = defaultdict(list)
+        for i in indices:
+            sources[eligible[i][0]["source"]].append(i)
+        budget = max(source_weights[source] for source in sources)
+        trust_total = sum(source_weights[source] for source in sources)
+        # Opportunity -> source -> distinct outcome. More policies never enlarge a source's share.
+        for source, members in sources.items():
+            share = source_weights[source] / trust_total / len(members)
+            for i in members:
+                age = max(0, cutoff - eligible[i][0]["open_time"]) / 86400
+                weights[i] = budget * share * 0.5 ** (age / half_life)
     provenance = [json.loads(row["provenance_json"]) for row, _ in eligible]
     broker = np.array([row["source"] == "LIVE" and context.get("broker_verified") is True
                        and context.get("environment") in ("mt5_demo", "mt5_real")
@@ -95,7 +145,7 @@ def build_dataset(rows: list[dict], *, cutoff: int, half_life: float, source_wei
         return float(scaled.sum() ** 2 / (scaled @ scaled))
     payload = {
         "cutoff": cutoff, "feature_schema": FEATURE_SCHEMA, "feature_names": list(META_FEATURE_NAMES),
-        "dataset_builder_version": 1, "config_snapshot": config_snapshot,
+        "dataset_builder_version": 2, "config_snapshot": config_snapshot,
         "weighting": {"source_weights": source_weights, "half_life_days": half_life, "virtual_cap": virtual_cap},
         "rows": [{k: v for k, v in row.items() if k != "created_at_ms"} for row, _ in eligible], "features": x.tolist(),
         "labels": [row["label"] for row, _ in eligible], "weights": weights.tolist(),

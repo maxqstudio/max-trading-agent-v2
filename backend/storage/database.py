@@ -162,6 +162,7 @@ class Database:
             if name not in columns:
                 await self._conn.execute(f"ALTER TABLE experiences ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
         await self._conn.execute("CREATE INDEX IF NOT EXISTS idx_exp_opportunity ON experiences(opportunity_id)")
+        await self._conn.execute("CREATE TABLE IF NOT EXISTS experience_lineage (outcome_id TEXT NOT NULL, provenance_json TEXT NOT NULL, PRIMARY KEY (outcome_id, provenance_json))")
         await self._conn.execute("CREATE TABLE IF NOT EXISTS learning_datasets (dataset_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)")
         await self._conn.commit()
 
@@ -243,6 +244,7 @@ class Database:
         async with aiosqlite.connect(str(self.db_path)) as conn:
             await self._write_trade(conn, trade)
             await conn.execute(self._INSERT_EXPERIENCE, experience)
+            await conn.execute("INSERT OR IGNORE INTO experience_lineage VALUES (?, ?)", (experience[0], experience[-1]))
             await conn.commit()
 
     async def _write_trade(self, conn: aiosqlite.Connection, trade: TradeRecord) -> None:
@@ -486,11 +488,14 @@ class Database:
 
     async def save_experience(self, row: tuple[Any, ...]) -> None:
         await self.conn.execute(self._INSERT_EXPERIENCE, row)
+        await self.conn.execute("INSERT OR IGNORE INTO experience_lineage VALUES (?, ?)", (row[0], row[-1]))
         await self.conn.commit()
 
     async def append_backtest_experiences(self, rows: list[tuple[Any, ...]]) -> None:
         async with aiosqlite.connect(str(self.db_path)) as conn:
             await conn.executemany(self._INSERT_EXPERIENCE, rows)
+            await conn.executemany("INSERT OR IGNORE INTO experience_lineage VALUES (?, ?)",
+                                   [(row[0], row[-1]) for row in rows])
             await conn.commit()
 
     async def list_experiences(
@@ -500,9 +505,13 @@ class Database:
         with_features_only: bool = False,
         train_cut: int | None = None,
         limit: int = 5000,
+        before: tuple[int, str] | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
+        if before is not None:
+            clauses.append("(open_time, exp_id) < (?, ?)")
+            params.extend(before)
         if sources:
             placeholders = ",".join("?" for _ in sources)
             clauses.append(f"source IN ({placeholders})")
@@ -515,8 +524,7 @@ class Database:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
         cur = await self.conn.execute(
-            f"SELECT * FROM experiences {where} ORDER BY open_time DESC, exp_id DESC LIMIT ?",
-            params,
+            f"SELECT * FROM experiences {where} ORDER BY open_time DESC, exp_id DESC LIMIT ?", params,
         )
         rows = await cur.fetchall()
         return [dict(r) for r in reversed(rows)]
