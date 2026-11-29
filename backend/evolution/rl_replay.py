@@ -4,12 +4,15 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
+import math
+import platform
+from importlib.metadata import version
 
 from backend.core.models import AccountState, MarketRegime, RLExitAction, Side, TradeSignal
 from backend.engine.exit_policy import ProfitLock, evaluate
-from backend.engine.hitrun_stop import HitRunArm, floor_volume, money_per_price, plan_stop
+from backend.engine.hitrun_stop import HitRunArm, HitRunPlan, floor_volume, money_per_price, plan_stop
 from backend.engine.filters import decide
-from backend.evolution.experience_integrity import fingerprint, opportunity_id
+from backend.evolution.experience_integrity import FEATURE_SCHEMA, fingerprint, opportunity_id
 from backend.evolution.replay_market import ReplayMarket
 from backend.evolution.replay_policies import ReplayPolicies
 from backend.evolution.rl_exit_agent import ExitTransition
@@ -21,33 +24,46 @@ from backend.risk.manager import PortfolioRiskManager
 from backend.risk.shields import MarketShields
 from backend.strategies.registry import StrategySuite
 
+REPLAY_VERSION = 2
+
 
 class HistoricalRLReplay:
     def __init__(self, config, bars, specs, *, seed=42, mode="TRAIN", baseline=None,
                  ticks=None, news_events=(), slippage_points=2., exploration=.1):
-        if mode not in ("TRAIN", "VALIDATION") or not 0 <= exploration <= 1 or slippage_points < 0:
+        if mode not in ("TRAIN", "VALIDATION") or not 0 <= exploration <= 1 or not math.isfinite(slippage_points) or slippage_points < 0:
             raise ValueError("Invalid replay settings")
         self.config = config.model_copy(deep=True)
+        if not math.isfinite(self.config.paper.start_equity) or self.config.paper.start_equity <= 0:
+            raise ValueError("Replay requires positive initial capital")
         self.market = ReplayMarket(bars, deepcopy(specs), ticks)
         self.specs = self.market.specs
         for spec in self.specs.values():
-            if min(spec.tick_size, spec.tick_value, spec.point, spec.volume_min, spec.volume_step) <= 0:
+            values = (spec.tick_size, spec.tick_value, spec.point, spec.volume_min, spec.volume_step, spec.volume_max)
+            if not all(math.isfinite(v) and v > 0 for v in values) or spec.volume_max < spec.volume_min:
                 raise ValueError("Replay needs positive broker specification")
             if self.config.paper.commission_per_lot is not None:
                 spec.commission_per_lot = self.config.paper.commission_per_lot
+            if not math.isfinite(spec.commission_per_lot) or spec.commission_per_lot < 0:
+                raise ValueError("Replay needs finite nonnegative commission")
         self.seed, self.mode = seed, mode
         self.slippage = slippage_points
         self.exploration = exploration
         self.news = deepcopy(list(news_events))
         self.initial_policy = ReplayPolicies(self.config, seed, baseline).snapshot()
-        self.manifest = dict(version=1, market=self.market.manifest, config=self.config.model_dump(mode="json"),
+        self.manifest = dict(version=REPLAY_VERSION, market=self.market.manifest, config=self.config.model_dump(mode="json"),
+            runtime={"python": platform.python_version(), "numpy": version("numpy"), "pydantic": version("pydantic")},
+            feature_schema=FEATURE_SCHEMA, exit_state_schema="r4:bars3:regime3:dl2-v1",
             specs={s: spec.model_dump(mode="json") for s, spec in sorted(self.specs.items())}, seed=seed,
             mode=mode, initial_policy=self.initial_policy, news=self.news, slippage_points=slippage_points,
             exploration=exploration, reward={"adverse_increment": .1, "drawdown_increment": .1,
                                            "exposure_per_minute": .001, "invalid_action": .1},
+            q_discount=.95, inference="quant strategy + neutral ML sizing p=0.5; no DL/ML/LLM inference",
             account_assumption="independent per-symbol research accounts; no portfolio eligibility claim")
         self.run_id = fingerprint(self.manifest)
         self.suite = StrategySuite.from_config(self.config)
+        self.context = {s: dict(m15=htf_bias_series(bs, 15), h1=htf_bias_series(bs, 60),
+                               ichi=ichimoku.htf_score_series(bs, 15), previous_day=prev_day_series(bs))
+                        for s, bs in self.market.bars.items()}
 
     def initial_state(self):
         return dict(policy=deepcopy(self.initial_policy), books={}, pending={}, scanned={}, accounts={},
@@ -64,7 +80,7 @@ class HistoricalRLReplay:
             state, events = self.step(state, index)
             store.checkpoint(self.run_id, index, state, events)
             # Use the same serialization boundary on uninterrupted and resumed runs.
-            state = json.loads(json.dumps(state, allow_nan=False))
+            state = json.loads(json.dumps(state, sort_keys=True, allow_nan=False))
         return self.report(state, end)
 
     def report(self, state, cursor):
@@ -138,8 +154,10 @@ class HistoricalRLReplay:
         if not verdict.allowed:
             events.append(dict(kind="BLOCK", symbol=symbol, reason=verdict.reason_code))
             return
-        m15, h1 = htf_bias_series(bars, 15)[-1], htf_bias_series(bars, 60)[-1]
-        previous_day = prev_day_series(bars)[-1]
+        context_index = state["scanned"][symbol] - 1
+        history = self.context[symbol]
+        m15, h1 = history["m15"][context_index], history["h1"][context_index]
+        previous_day = history["previous_day"][context_index]
         signals = self.suite.scan_all(symbol, bars, assessment.indicators, assessment.regime,
                                      context={"prev_day": previous_day, "htf_m15": m15, "htf_h1": h1})
         if not signals:
@@ -149,11 +167,12 @@ class HistoricalRLReplay:
         signal = max(signals, key=lambda s: s.confidence * weights.get(s.strategy_id, 0.))
         sign = 1 if signal.side == Side.BUY else -1
         context = dict(m15=alignment(sign, m15), h1=alignment(sign, h1),
-                       session=session_of(bars[-1].timestamp), ichi=int(sign * ichimoku.htf_score_series(bars, 15)[-1]))
+                       session=session_of(bars[-1].timestamp), ichi=int(sign * history["ichi"][context_index]))
         if self.mode == "VALIDATION":
             f = self.config.filters
             decision = decide(policies.filters, htf_mode=f.htf_mode, htf_timeframe=f.htf_timeframe,
-                session_mode=f.session_mode, blocked_sessions=f.blocked_sessions, m15=context["m15"],
+                session_mode="on" if self.config.shields.preferred_sessions_only and f.session_mode == "off" else f.session_mode,
+                blocked_sessions=f.blocked_sessions, m15=context["m15"],
                 h1=context["h1"], session=context["session"], ichimoku_mode=f.ichimoku_mode, ichi=context["ichi"],
                 ichi_threshold=f.ichimoku_threshold, strategy_id=signal.strategy_id, regime=signal.regime.value,
                 trend_strategies_require_htf=f.trend_strategies_require_htf, block_breakout_in_ranging=f.block_breakout_in_ranging)
@@ -173,6 +192,9 @@ class HistoricalRLReplay:
         symbol, spec = event["symbol"], self.specs[event["symbol"]]
         if event["start_ms"] < pending["decision_ms"]:
             raise ValueError("Replay fill precedes the decision")
+        if event["start_ms"] - pending["decision_ms"] > self.config.instruments.order_ttl_ms:
+            events.append(dict(kind="BLOCK", symbol=symbol, reason="ORDER_EXPIRED"))
+            return
         sig = TradeSignal.model_validate(pending["signal"])
         sign = 1 if sig.side == Side.BUY else -1
         entry = event["open"] + (event["spread"] if sign == 1 else 0) + sign * self.slippage * spec.point
@@ -199,10 +221,12 @@ class HistoricalRLReplay:
         positions = [base]
         h = self.config.paper.hit_run
         default = HitRunArm(h.sl_atr_mult, h.time_stop_bars)
-        for arm in policies.tuner.arms(default):
+        for arm in (policies.tuner.arms(default) if h.own_stop else [default]):
             plan = plan_stop(side=sig.side, entry=entry, atr=sig.atr, spread_px=event["spread"], spec=spec,
                 normal_sl=decision.adjusted_sl, normal_volume=decision.volume, commission_per_lot=spec.commission_per_lot,
                 min_net_profit=h.min_net_profit, max_loss_mult=h.max_loss_mult, sl_min_spread_mult=h.sl_min_spread_mult, arm=arm)
+            if not h.own_stop:
+                plan = HitRunPlan(decision.adjusted_sl, decision.volume, base["risk"], risk_money, arm)
             if plan:
                 positions.append({**deepcopy(base), "style": "hitrun", "arm": arm.key,
                     "account_role": pending["selected_style"] == "hitrun" and arm.key == pending["selected_arm"],
@@ -294,6 +318,8 @@ class HistoricalRLReplay:
                   - penalty["exposure_per_minute"] * elapsed_minutes - penalty["invalid_action"] * invalid)
         regime = MarketRegime(p["regime"])
         allowed = policies.exit.eligible_actions(raw_r, p["at_be"], p["partial"])
+        if not self.config.ai.rl_exit_enabled:
+            allowed = (RLExitAction.HOLD,)
         half = floor_volume(p["volume"] / 2, spec)
         if half < spec.volume_min or p["volume"] - half < spec.volume_min:
             allowed = tuple(a for a in allowed if a != RLExitAction.PARTIAL_50)
@@ -311,14 +337,14 @@ class HistoricalRLReplay:
                 tuple(RLExitAction(a) for a in p["eligible"]), () if terminal else allowed, regime,
                 p["state_ms"], event["time_ms"], cost_r)
             if self.mode == "TRAIN":
-                policies.exit.update_transition(transition)
+                policies.exit.update_transition(transition, discount=self.manifest["q_discount"])
             events.append(dict(kind="TRANSITION", opportunity=p["opportunity"], symbol=p["symbol"],
                 transition=asdict(transition), net_value_r=current_r, invalid_execution=invalid))
             if not terminal:
                 action = policies.exit.select_action(raw_r, int(held), regime, False, p["at_be"], p["partial"])
                 if action not in allowed:
                     action = RLExitAction.HOLD
-                if self.mode == "TRAIN" and policies.bandit.rng.random() < self.exploration:
+                if self.mode == "TRAIN" and self.config.ai.rl_exit_enabled and policies.bandit.rng.random() < self.exploration:
                     action = allowed[int(policies.bandit.rng.integers(len(allowed)))]
                 p.update(action=action.value, eligible=[a.value for a in allowed], state=next_state)
                 _, new_sl = evaluate(ProfitLock(self.config.exits.be_at_r, self.config.exits.be_offset_r,

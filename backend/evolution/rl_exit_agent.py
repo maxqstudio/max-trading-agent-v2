@@ -30,6 +30,15 @@ class ExitTransition:
     execution_cost_r: float
 
     def __post_init__(self):
+        for key in (self.state, self.next_state):
+            if key is None:
+                continue
+            try:
+                parts = tuple(map(int, key.split(":")))
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise ValueError("Invalid exit-state encoding") from exc
+            if len(parts) != 4 or any(not 0 <= part < bound for part, bound in zip(parts, (4, 3, 3, 2))):
+                raise ValueError("Invalid exit-state encoding")
         if self.action not in self.eligible or any(a not in ACTIONS for a in self.eligible + self.next_eligible):
             raise ValueError("Transition action is not eligible")
         if not math.isfinite(self.reward) or not math.isfinite(self.execution_cost_r) or self.execution_cost_r < 0:

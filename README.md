@@ -80,3 +80,7 @@ MT5 backfill and CSV imports feed the same M1 `bars` table. Training Ground repl
 Evolution uses closed bars for the 1D-CNN and labeled experiences for the ML meta-labeler. It multiplies each source weight by exponential recency decay. Both trade timestamps must fall within the training cutoff. Model selection uses a separate window from the final OOS and Monte Carlo gate.
 
 Run Training Ground or Evolution from the dashboard to stage eligible candidates. Passing OOS and Monte Carlo opens Shadow Arena. A candidate that passes Shadow Arena becomes `PENDING_APPROVAL` for the operator. Promotion and rollback switch the versioned configuration and DL/ML bundle together. The offline CLI produces the audit report. Simulator runs use separate database and snapshot paths.
+
+## Offline historical RL research
+
+Phase 02 provides deterministic historical replay into isolated candidate bandit, exit-Q, exit-style, hitrun and filter policies. Use `scripts/replay_rl.py` with a read-only source database, explicit UTC period and separate artifact database. It supports checkpoint/resume and frozen later-period baseline/candidate comparisons. Artifacts cannot activate a Champion or authorize broker orders. See [Phase 02 usage, evidence and limitations](docs/phase02-historical-rl-replay.md).

@@ -9,6 +9,8 @@ from backend.evolution.experience_integrity import fingerprint
 class ReplayMarket:
     def __init__(self, bars: dict, specs: dict, ticks: dict | None = None):
         self.bars = {symbol: deepcopy(list(values)) for symbol, values in sorted(bars.items())}
+        if set(ticks or {}) - set(self.bars):
+            raise ValueError("Historical ticks require matching bar context")
         self.specs = specs
         self.ends = {}
         self.events = []
@@ -50,8 +52,12 @@ class ReplayMarket:
             last[event["symbol"]] = i
         for i in last.values():
             self.events[i]["last"] = True
+        if not self.events:
+            raise ValueError("Replay requires historical events")
         self.manifest = {"bars": {s: fingerprint([b.model_dump(mode="json") for b in bs]) for s, bs in self.bars.items()},
                          "events_hash": fingerprint(self.events), "modes": modes, "event_count": len(self.events),
+                         "data_start_ms": min(e["start_ms"] for e in self.events),
+                         "data_end_ms": max(e["time_ms"] for e in self.events),
                          "timestamps": "UTC", "ohlc_assumptions": "constant recorded spread, adverse gap fills, stop before target"}
 
     def closed_bars(self, event):
