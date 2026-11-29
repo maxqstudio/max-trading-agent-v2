@@ -347,7 +347,7 @@ class HistoricalRLReplay:
         next_state = None if terminal else policies.exit.encode_state(raw_r, int(held), regime, False)
         # Report incurred friction once; reward uses changes in net liquidation value.
         entry_cost = 0. if p["entry_cost_recorded"] else (
-            ((p["entry_spread"] if sign == 1 else 0) + self.slippage * spec.point)
+            ((p["entry_spread"] if sign == 1 else 0) + p.get("entry_slippage_points", self.slippage) * spec.point)
             * money_per_price(spec) + spec.commission_per_lot / 2) * p["initial_volume"]
         closed_volume = previous_volume - p["volume"] + (p["volume"] if terminal else 0)
         exit_cost = (((event["spread"] if sign == -1 else 0) + self.slippage * spec.point)

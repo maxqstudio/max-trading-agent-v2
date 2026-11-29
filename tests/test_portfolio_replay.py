@@ -95,3 +95,172 @@ def test_future_candle_cannot_fund_an_earlier_other_symbol_fill(tmp_path):
     for engine, store in zip((first, second), stores):
         engine.run(store, max_events=85)
     assert stores[0].load(first.run_id)[2] == stores[1].load(second.run_id)[2]
+
+
+@pytest.mark.parametrize("field,reason", [("max_concurrent_positions", "MAX_POSITIONS"),
+                                           ("max_usd_correlated_positions", "USD_CORRELATION_CAP")])
+def test_existing_risk_caps_include_pending_reservations(tmp_path, field, reason):
+    engine = portfolio(configure=lambda cfg: setattr(cfg.risk, field, 1))
+    store = ReplayStore(tmp_path / "cap.db")
+    result = engine.run(store)
+    assert result["max_concurrent_positions"] == 1
+    assert any(e.get("reason") == reason for e in ledger(store, engine.run_id))
+
+
+def test_rejections_cost_stress_and_swap_are_deterministic(tmp_path):
+    engine = portfolio(assumptions={"reject_probability": 1.})
+    store = ReplayStore(tmp_path / "reject.db")
+    result = engine.run(store)
+    assert result["trades"] == 0
+    assert any(e.get("reason") == "BROKER_REJECTION" for e in ledger(store, engine.run_id))
+    stressed = portfolio(assumptions={"session_cost_multipliers": {"london": 3.}, "slippage_jitter_points": 2.})
+    assert stressed.run_id != portfolio().run_id
+    assert stressed.market.manifest["events_hash"] != portfolio().market.manifest["events_hash"]
+    position = dict(symbol="EURUSD", side="BUY", entry=1.1, swap_accrued=3., initial_volume=1.)
+    assert stressed._net(position, 1.1, .5) == pytest.approx(stressed._net({**position, "swap_accrued": 0.}, 1.1, .5) - 1.5)
+
+
+def test_persistent_kill_switch_clears_pending_and_closes_portfolio(tmp_path):
+    kill_at = (1736150400 + 83 * 60) * 1000
+    engine = portfolio(assumptions={"kill_at_ms": kill_at})
+    store = ReplayStore(tmp_path / "kill.db")
+    engine.run(store, max_events=84)
+    state = store.load(engine.run_id)[2]
+    assert state["killed"] and not state["pending"]
+    assert not engine._positions(state)
+    report = portfolio(assumptions={"kill_at_ms": kill_at}).run(store)
+    assert report["killed"]
+    assert all(e["time_ms"] < kill_at for e in ledger(store, engine.run_id) if e["kind"] == "OPEN")
+    assert any(e.get("reason") == "PORTFOLIO_KILL_SWITCH" for e in ledger(store, engine.run_id) if e["kind"] == "CLOSE")
+
+
+def test_pending_expiry_without_next_quote(tmp_path):
+    engine = portfolio(symbols=("EURUSD",), configure=lambda c: setattr(c.risk, "consecutive_loss_limit", 100))
+    # Closed-bar signal at 80m, but the next opening quote is absent.
+    engine.market.events[80]["quotes"] = []
+    store = ReplayStore(tmp_path / "expiry.db")
+    engine.run(store)
+    assert any(e.get("reason") == "ORDER_EXPIRED" for e in ledger(store, engine.run_id))
+
+
+def test_missing_explicit_margin_is_rejected():
+    with pytest.raises(ValueError, match="margin_per_lot"):
+        portfolio(assumptions={"margin_per_lot": {}})
+
+
+def test_correlated_day_bootstrap_preserves_market_blocks_and_cost_stress():
+    from backend.evolution.portfolio_stress import block_bootstrap_stress
+
+    trades = [dict(time_ms=(1736150400 + day * 86400 + i * 60) * 1000,
+                   symbol=symbol, net_money=-10 if day % 2 else 12, transaction_costs=2.)
+              for day in range(4) for i, symbol in enumerate(("EURUSD", "GBPUSD"))]
+    base = block_bootstrap_stress(trades, initial_equity=1000, iterations=100, seed=42)
+    stress = block_bootstrap_stress(trades, initial_equity=1000, iterations=100, seed=42, cost_multiplier=3.)
+    assert base == block_bootstrap_stress(trades, initial_equity=1000, iterations=100, seed=42)
+    assert base["block_count"] == 4 and base["minimum_block_trades"] == 2
+    assert stress["median_return_pct"] < base["median_return_pct"]
+    assert stress["p95_max_dd_pct"] > base["p95_max_dd_pct"]
+    assert base["evidence"] == "INSUFFICIENT_EVIDENCE"
+
+
+@pytest.mark.parametrize("settings", [dict(max_total_risk_pct=0), dict(max_margin_fraction=1.1),
+    dict(max_quote_age_ms=-1), dict(reject_probability=1.1), dict(slippage_jitter_points=-1),
+    dict(margin_per_lot={"EURUSD": float("nan"), "GBPUSD": 1}),
+    dict(session_cost_multipliers={"late": .5}), dict(swap_cost_per_lot_day={"EURUSD": -1})])
+def test_invalid_portfolio_assumptions_fail_closed(settings):
+    with pytest.raises(ValueError):
+        portfolio(assumptions=settings)
+
+
+def test_partial_settlement_and_final_close_reconcile_shared_equity(tmp_path):
+    from backend.evolution.replay_policies import ReplayPolicies
+
+    engine = portfolio()
+    store = ReplayStore(tmp_path / "partial.db")
+    engine.run(store, max_events=37)
+    state = store.load(engine.run_id)[2]
+    p = next(p for p in state["books"]["EURUSD"] if p["account_role"])
+    p.update(action="PARTIAL_50", action_pending=True, tp=2., sl=1., partial=False,
+             eligible=["HOLD", "PARTIAL_50"])
+    before = state["account"]["balance"]
+    volume = p["volume"]
+    quote = dict(state["quotes"]["EURUSD"], open=p["entry"]+.0001, low=p["entry"]+.0001,
+                 high=p["entry"]+.0001, close=p["entry"]+.0001, time_ms=p["state_ms"]+1,
+                 start_ms=p["state_ms"]+1, defer_policy_decision=True)
+    state["quotes"]["EURUSD"] = quote
+    policies, events = ReplayPolicies(engine.config, 42, state["policy"]), []
+    engine._advance_book(state, quote, policies, events)
+    assert p["volume"] < volume and p["partial"]
+    assert state["account"]["balance"] == pytest.approx(before + p["realized"])
+    engine._advance_book(state, quote, policies, events, force=True)
+    close = next(e for e in events if e["kind"] == "CLOSE" and e["account_role"])
+    assert state["account"]["balance"] == pytest.approx(before + close["net_money"])
+
+
+def test_stale_other_symbol_blocks_new_admission(tmp_path):
+    from backend.evolution.replay_policies import ReplayPolicies
+
+    engine = portfolio()
+    store = ReplayStore(tmp_path / "stale.db")
+    engine.run(store, max_events=36)
+    state = store.load(engine.run_id)[2]
+    state["quotes"]["EURUSD"]["time_ms"] -= 1000000
+    p = next(p for p in state["books"]["GBPUSD"] if p["account_role"])
+    pending = dict(opportunity=p["opportunity"])
+    events = []
+    engine._open(state, pending, state["quotes"]["GBPUSD"], engine._shields(state),
+                 ReplayPolicies(engine.config,42,state["policy"]), events)
+    assert events[-1]["reason"] == "STALE_PORTFOLIO_QUOTE"
+
+
+def test_process_crash_portfolio_resume_matches_uninterrupted(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    artifact = tmp_path / "crash.db"
+    code = ("import sys,os;sys.path.insert(0,'tests');from test_portfolio_replay import portfolio;"
+            "from backend.evolution.replay_store import ReplayStore;"
+            "portfolio().run(ReplayStore(sys.argv[1]),max_events=36);os._exit(73)")
+    process = subprocess.run([sys.executable, "-c", code, str(artifact)], cwd=Path(__file__).resolve().parents[1])
+    assert process.returncode == 73
+    engine = portfolio()
+    resumed = ReplayStore(artifact)
+    report = engine.run(resumed)
+    normal = ReplayStore(tmp_path / "normal.db")
+    assert report == portfolio().run(normal)
+    assert resumed.events(engine.run_id) == normal.events(engine.run_id)
+
+
+def test_portfolio_cli_e2e_keeps_source_immutable_and_reports_simulation(tmp_path):
+    import json
+    import sqlite3
+    import yaml
+    from datetime import datetime, timezone
+    from scripts.backtest_portfolio import parser, run
+
+    setup = portfolio()
+    source = tmp_path / "bars.db"
+    with sqlite3.connect(source) as conn:
+        conn.execute("CREATE TABLE bars (symbol TEXT,timeframe TEXT,timestamp INTEGER,open REAL,high REAL,low REAL,close REAL,volume REAL,spread_points REAL)")
+        conn.executemany("INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?)", [tuple(b.model_dump().values())
+                         for values in setup.market.bars.values() for b in values])
+        before = list(conn.iterdump())
+    cfg, assumptions = tmp_path / "config.yaml", tmp_path / "assumptions.json"
+    cfg.write_text(yaml.safe_dump(setup.config.model_dump(mode="json")))
+    assumptions.write_text(json.dumps(setup.assumptions.model_dump(mode="json")))
+    stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+    start = setup.market.bars["EURUSD"][0].timestamp
+    args = parser().parse_args(["--source-db", str(source), "--artifacts", str(tmp_path / "portfolio.db"),
+        "--config",str(cfg),"--assumptions-json",str(assumptions),"--from-utc",stamp(start),
+        "--to-utc",stamp(start+100*60),"--compare"])
+    report = run(args)
+    assert report["simulation_only"] and not report["promotion_authorized"]
+    assert report["comparison"]["baseline"]["portfolio"]["completed"]
+    assert "phase02_independent_accounts" in report["comparison"]["baseline"]
+    assert report["legacy"] is not None
+    with sqlite3.connect(source) as conn:
+        assert list(conn.iterdump()) == before
+    args.artifacts = str(source)
+    with pytest.raises(ValueError, match="must differ"):
+        run(args)

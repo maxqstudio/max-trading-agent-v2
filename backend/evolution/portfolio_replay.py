@@ -14,6 +14,7 @@ from backend.evolution.replay_metrics import record_metrics
 from backend.evolution.replay_policies import ReplayPolicies
 from backend.evolution.rl_replay import HistoricalRLReplay
 from backend.features.regime import classify_regime
+from backend.features.htf import session_of
 
 
 class PortfolioAssumptions(BaseModel):
@@ -25,6 +26,10 @@ class PortfolioAssumptions(BaseModel):
     max_quote_age_ms: int = Field(default=90000, gt=0)
     max_drawdown_pct: float = Field(default=10., gt=0, le=100)
     kill_at_ms: int | None = Field(default=None, ge=0)
+    reject_probability: float = Field(default=0., ge=0, le=1)
+    slippage_jitter_points: float = Field(default=0., ge=0)
+    session_cost_multipliers: dict[str, float] = Field(default_factory=dict)
+    swap_cost_per_lot_day: dict[str, float] = Field(default_factory=dict)
 
 
 class PortfolioReplay(HistoricalRLReplay):
@@ -33,13 +38,29 @@ class PortfolioReplay(HistoricalRLReplay):
             raise ValueError("Portfolio evaluation requires frozen policies")
         kwargs["mode"] = "VALIDATION"
         kwargs["exploration"] = 0.
-        super().__init__(config, bars, specs, **kwargs)
         self.assumptions = PortfolioAssumptions.model_validate(assumptions)
         if set(bars) - set(self.assumptions.margin_per_lot) or any(
                 not math.isfinite(v) or v <= 0 for v in self.assumptions.margin_per_lot.values()):
             raise ValueError("Every symbol needs positive account-currency margin_per_lot")
+        if any(not math.isfinite(v) or v < 1 for v in self.assumptions.session_cost_multipliers.values()):
+            raise ValueError("Session cost stress multipliers must be finite and >= 1")
+        if any(not math.isfinite(v) or v < 0 for v in self.assumptions.swap_cost_per_lot_day.values()):
+            raise ValueError("Swap costs must be finite nonnegative estimates")
+        source_hash = fingerprint({s: [b.model_dump(mode="json") for b in bs] for s, bs in sorted(bars.items())})
+        bars = deepcopy(bars)
+        for values in bars.values():
+            for bar in values:
+                bar.spread_points *= self.assumptions.session_cost_multipliers.get(session_of(bar.timestamp), 1.)
+        if kwargs.get("ticks"):
+            kwargs["ticks"] = deepcopy(kwargs["ticks"])
+            for quotes in kwargs["ticks"].values():
+                for tick in quotes:
+                    mult = self.assumptions.session_cost_multipliers.get(session_of(tick.timestamp_ms // 1000), 1.)
+                    tick.ask = tick.bid + (tick.ask - tick.bid) * mult
+        super().__init__(config, bars, specs, **kwargs)
         self.market = PortfolioMarket(self.market.bars, self.specs, kwargs.get("ticks"))
         self.manifest.update(engine="portfolio-v1", market=self.market.manifest,
+            original_bars_hash=source_hash,
             portfolio=self.assumptions.model_dump(mode="json"),
             account_assumption="one shared virtual account; explicit static account-currency margin estimates")
         self.run_id = fingerprint(self.manifest)
@@ -49,7 +70,7 @@ class PortfolioReplay(HistoricalRLReplay):
         capital = self.config.paper.start_equity
         state.update(account=dict(balance=capital, equity=capital, day="", day_start=capital,
             losses=0, cooldown=0, peak=capital, balance_peak=capital, daily_locked=False),
-            quotes={}, killed=False, kill_reason="", curve=[], max_floating_dd_pct=0., max_realized_dd_pct=0.,
+            quotes={}, killed=False, kill_reason="", max_floating_dd_pct=0., max_realized_dd_pct=0.,
             max_open_risk_pct=0., max_margin=0., max_concurrent_positions=0)
         return state
 
@@ -90,6 +111,10 @@ class PortfolioReplay(HistoricalRLReplay):
         if state["killed"] or state["account"]["daily_locked"]:
             reject(state["kill_reason"] or "DAILY_DD_LOCKOUT")
             return
+        chance = int(fingerprint([self.seed, pending["opportunity"], event["time_ms"], "reject"])[:16], 16) / 2**64
+        if not pending.get("reservation_probe") and chance < self.assumptions.reject_probability:
+            reject("BROKER_REJECTION")
+            return
         if any(event["time_ms"] - q["time_ms"] > self.assumptions.max_quote_age_ms
                for s, q in state["quotes"].items() if any(p["symbol"] == s for p in self._positions(state))):
             reject("STALE_PORTFOLIO_QUOTE")
@@ -97,7 +122,12 @@ class PortfolioReplay(HistoricalRLReplay):
         count = len(state["books"].get(symbol, []))
         start = len(events)
         state["accounts"][symbol] = state["account"]
-        super()._open(state, pending, event, shield, policies, events)
+        original_slip = self.slippage
+        self.slippage = self._slippage(event)
+        try:
+            super()._open(state, pending, event, shield, policies, events)
+        finally:
+            self.slippage = original_slip
         added = state["books"].get(symbol, [])[count:]
         selected = next((p for p in added if p["account_role"]), None)
         if selected is None:
@@ -120,7 +150,10 @@ class PortfolioReplay(HistoricalRLReplay):
             return
         for p in added:
             p["settled"] = 0.
-        events[-1].update(margin=margin, portfolio_risk=risk, equity=equity)
+            p["entry_slippage_points"] = p["exit_slip"] = self._slippage(event)
+        events[-1].update(margin=margin, portfolio_risk=risk, equity=equity,
+            entry=selected["entry"], sl=selected["sl"], tp=selected["tp"], side=selected["side"],
+            strategy=selected["strategy"], regime=selected["regime"], policy_hash=fingerprint(state["policy"]))
 
     def _reserve(self, state, event, shield, policies, events):
         symbol = event["symbol"]
@@ -130,7 +163,7 @@ class PortfolioReplay(HistoricalRLReplay):
         probe = deepcopy(state)
         probe_events = []
         quote = dict(event, start_ms=event["time_ms"], open=event["close"])
-        self._open(probe, pending, quote, shield, policies, probe_events)
+        self._open(probe, {**pending, "reservation_probe": True}, quote, shield, policies, probe_events)
         selected = next((p for p in probe["books"].get(symbol, []) if p["account_role"]), None)
         if not selected:
             events.extend(e for e in probe_events if e["kind"] == "BLOCK")
@@ -142,10 +175,50 @@ class PortfolioReplay(HistoricalRLReplay):
         state["pending"][symbol] = pending
         events.append(dict(kind="RESERVE", symbol=symbol, risk=pending["reservation"]["risk"]))
 
+    def _slippage(self, event):
+        chance = int(fingerprint([self.seed, event["symbol"], event["time_ms"], "slip"])[:16], 16) / 2**64
+        mult = self.assumptions.session_cost_multipliers.get(session_of(event["time_ms"] // 1000), 1.)
+        return (self.manifest["slippage_points"] + chance * self.assumptions.slippage_jitter_points) * mult
+
+    def _net(self, p, price, volume):
+        original = self.slippage
+        self.slippage = p.get("exit_slip", original)
+        try:
+            return super()._net(p, price, volume) - p.get("swap_accrued", 0.) * volume / p.get("initial_volume", 1.)
+        finally:
+            self.slippage = original
+
+    def _advance(self, p, event, policies, account, events, force_end):
+        elapsed_days = max(0, event["time_ms"] - p["state_ms"]) / 86400000
+        swap = self.assumptions.swap_cost_per_lot_day.get(p["symbol"], 0.) * elapsed_days * p["initial_volume"]
+        p["swap_accrued"] = p.get("swap_accrued", 0.) + swap
+        p["total_cost_money"] = p.get("total_cost_money", 0.) + swap * p["volume"] / p["initial_volume"]
+        p["exit_slip"] = self._slippage(event)
+        original = self.slippage
+        self.slippage = p["exit_slip"]
+        start = len(events)
+        try:
+            closed = super()._advance(p, event, policies, account, events, force_end)
+        finally:
+            self.slippage = original
+        if force_end and event.get("force_reason"):
+            for item in events[start:]:
+                if item["kind"] == "CLOSE" and item["reason"] == "DATA_END":
+                    item["reason"] = event["force_reason"]
+        for item in events[start:]:
+            if item["kind"] == "CLOSE":
+                item.update(open_ms=p["open_ms"], strategy=p["strategy"], regime=p["regime"],
+                            side=p["side"], initial_volume=p["initial_volume"],
+                            mark_mae_r=p["adverse"], mark_mfe_r=p["peak"])
+        return closed
+
     def _advance_book(self, state, event, policies, events, force=False):
         symbol = event["symbol"]
         account = state["account"]
         keep = []
+        force = force or state["killed"] or account["daily_locked"]
+        if force:
+            event = dict(event, force_reason=state["kill_reason"] or "DAILY_DD_LOCKOUT")
         for p in state["books"].get(symbol, []):
             closed = self._advance(p, event, policies, account, events, force or bool(event.get("last")))
             if p["account_role"]:
@@ -207,10 +280,11 @@ class PortfolioReplay(HistoricalRLReplay):
         self._mark(state, now, events)
         if state["killed"] or state["account"]["daily_locked"]:
             for symbol in sorted(state["books"]):
-                if state["books"][symbol]:
+                if state["books"][symbol] and state["quotes"][symbol]["time_ms"] == now:
                     quote = state["quotes"][symbol]
                     flat = dict(quote, time_ms=now, start_ms=now,
-                                open=quote["close"], low=quote["close"], high=quote["close"])
+                                open=quote["close"], low=quote["close"], high=quote["close"],
+                                force_reason=state["kill_reason"] or "DAILY_DD_LOCKOUT")
                     self._advance_book(state, flat, policies, events, force=True)
         for symbol, pending in list(state["pending"].items()):
             if now - pending["decision_ms"] > self.config.instruments.order_ttl_ms:
@@ -227,11 +301,16 @@ class PortfolioReplay(HistoricalRLReplay):
                     if not any(p["symbol"] == symbol for p in self._positions(state)) and not event.get("last") and symbol not in state["pending"]:
                         self._scan(state, event, bars, assessment, policies, shield, events)
                         self._reserve(state, event, shield, policies, events)
-        for event in group["quotes"]:
+        # Multiple ticks can share millisecond timestamps. Decisions fill only on
+        # the final observed quote, never an earlier quote from the same batch.
+        for event in {e["symbol"]: e for e in group["quotes"]}.values():
             pending = state["pending"].pop(event["symbol"], None)
             if pending:
-                self._open(state, pending, event, shield, policies, events)
-        state["curve"].append(self._mark(state, now, events))
+                if event.get("last"):
+                    events.append(dict(kind="BLOCK", symbol=event["symbol"], reason="DATA_END_CANCEL"))
+                else:
+                    self._open(state, pending, event, shield, policies, events)
+        events.append(dict(kind="EQUITY", **self._mark(state, now, events)))
         state["spreads"] = {s: list(v) for s, v in shield._spread_history.items()}
         state["shocks"] = dict(shield._shock_until_ts)
         state["accounts"] = {}  # One persisted account, no aliased per-symbol copies.

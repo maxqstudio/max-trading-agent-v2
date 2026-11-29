@@ -1,0 +1,11 @@
+{
+  "margin_per_lot": {"XAUUSD": 2000.0, "EURUSD": 1000.0, "GBPUSD": 1000.0, "USDJPY": 1000.0},
+  "max_total_risk_pct": 2.0,
+  "max_margin_fraction": 1.0,
+  "max_quote_age_ms": 90000,
+  "max_drawdown_pct": 10.0,
+  "reject_probability": 0.0,
+  "slippage_jitter_points": 0.0,
+  "session_cost_multipliers": {},
+  "swap_cost_per_lot_day": {}
+}
