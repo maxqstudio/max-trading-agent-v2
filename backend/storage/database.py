@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -155,6 +156,13 @@ class Database:
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        columns = {r[1] for r in await (await self._conn.execute("PRAGMA table_info(experiences)")).fetchall()}
+        for name, default in (("opportunity_id", ""), ("feature_schema", "legacy_unknown"),
+                              ("provenance_json", '{"attribution":"legacy_unknown"}')):
+            if name not in columns:
+                await self._conn.execute(f"ALTER TABLE experiences ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
+        await self._conn.execute("CREATE INDEX IF NOT EXISTS idx_exp_opportunity ON experiences(opportunity_id)")
+        await self._conn.execute("CREATE TABLE IF NOT EXISTS learning_datasets (dataset_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -468,21 +476,20 @@ class Database:
         return [dict(r) for r in reversed(rows)]
 
     _INSERT_EXPERIENCE = """
-        INSERT OR REPLACE INTO experiences (
+        INSERT OR IGNORE INTO experiences (
             exp_id, source, book, symbol, strategy_id, regime, side,
             open_time, close_time, pnl_r, pnl_money, mae_r, mfe_r,
             spread_points, ml_confidence, dl_confidence, exit_reason,
-            features_json, label, source_weight, created_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            features_json, label, source_weight, created_at_ms, opportunity_id, feature_schema, provenance_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
 
     async def save_experience(self, row: tuple[Any, ...]) -> None:
         await self.conn.execute(self._INSERT_EXPERIENCE, row)
         await self.conn.commit()
 
-    async def replace_backtest_experiences(self, rows: list[tuple[Any, ...]]) -> None:
+    async def append_backtest_experiences(self, rows: list[tuple[Any, ...]]) -> None:
         async with aiosqlite.connect(str(self.db_path)) as conn:
-            await conn.execute("DELETE FROM experiences WHERE source = 'BACKTEST' AND book = 'training_ground'")
             await conn.executemany(self._INSERT_EXPERIENCE, rows)
             await conn.commit()
 
@@ -533,3 +540,15 @@ class Database:
         )
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def save_learning_dataset(self, payload: dict) -> None:
+        encoded = await asyncio.to_thread(json.dumps, payload, sort_keys=True, allow_nan=False)
+        async with aiosqlite.connect(str(self.db_path)) as conn:
+            await conn.execute("INSERT OR IGNORE INTO learning_datasets VALUES (?, ?)", (payload["dataset_id"], encoded))
+            await conn.commit()
+
+    async def load_learning_dataset(self, dataset_id: str) -> dict:
+        row = await (await self.conn.execute("SELECT payload_json FROM learning_datasets WHERE dataset_id = ?", (dataset_id,))).fetchone()
+        if row is None:
+            raise KeyError(dataset_id)
+        return json.loads(row[0])
