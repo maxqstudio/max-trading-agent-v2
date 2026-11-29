@@ -31,6 +31,7 @@ class PendingOrderRecord:
     spread_at_entry: float = 0.0
     dispatched_at_ms: int = 0
     entry_features: list[float] = field(default_factory=list)
+    learning_context: dict = field(default_factory=dict)
     exit_style: str = ""  # "normal" or "hitrun", decided at entry
     time_stop_bars: int = 0  # Hit & Run time stop (M1 bars, 0 = off)
     tp_stages: list[float] = field(default_factory=list)  # staged targets before the TP
@@ -65,6 +66,7 @@ class TrackedPositionMeta:
     last_rl_action: RLExitAction = RLExitAction.HOLD
     rl_trace: list[str] = field(default_factory=lambda: ["HOLD"])
     entry_features: list[float] = field(default_factory=list)
+    learning_context: dict = field(default_factory=dict)
     exit_style: str = ""  # "" = opened before exit styles were fixed at entry
     time_stop_bars: int = 0
     tp_stages: list[float] = field(default_factory=list)
@@ -138,6 +140,7 @@ class IdempotentOrderStateMachine:
         time_stop_bars: int = 0,
         tp_stages: list[float] | None = None,
         entry_features: list[float] | None = None,
+        learning_context: dict | None = None,
     ) -> bool:
         """Idempotently enqueue an order command. Returns False if duplicate ID or inflight open exists."""
         if cmd.client_order_id in self._seen_ids:
@@ -156,6 +159,7 @@ class IdempotentOrderStateMachine:
         self._orders[cmd.client_order_id] = PendingOrderRecord(
             command=cmd,
             entry_features=list(entry_features or []),
+            learning_context=dict(learning_context or {}),
             status=OrderStatus.PENDING_DISPATCH,
             strategy_id=strategy_id or cmd.strategy_id,
             regime=regime,
@@ -233,6 +237,7 @@ class IdempotentOrderStateMachine:
                     time_stop_bars=rec.time_stop_bars,
                     tp_stages=list(rec.tp_stages),
                     entry_features=list(rec.entry_features),
+                    learning_context=dict(rec.learning_context),
                     initial_volume=rec.command.volume,
                 )
             processed.append(ack)
@@ -299,6 +304,7 @@ class IdempotentOrderStateMachine:
                         ticket=tk,
                         trade_id=f"MT5-{meta.position_id}-{open_time}",
                         entry_features=meta.entry_features,
+                        learning_context=meta.learning_context,
                         broker_verified=broker_close is not None,
                         is_shadow=False,
                         version_id=active_version,
@@ -353,6 +359,7 @@ class IdempotentOrderStateMachine:
                     bandit_weight=rec.bandit_weight if rec else 0.25,
                     spread_at_entry=rec.spread_at_entry if rec else 0.0,
                     entry_features=list(rec.entry_features) if rec else [],
+                    learning_context=dict(rec.learning_context) if rec else {},
                     initial_volume=pos.volume,
                 )
                 self.active_positions[tk] = meta

@@ -181,3 +181,8 @@ supervisor:
   daily_budget_usd: 5.0
   max_price_drift_atr: 0.25 # skip if price moved this far against the entry while waiting
   review_in_shadow: true    # review paper trades too, to judge the supervisor before live
+
+# Baseline trust assumptions; validate using comparable later evaluation periods.
+experiences:
+  source_weights: {LIVE: 1.00, PAPER: 0.85, SHADOW: 0.85, BACKTEST: 0.30}
+  virtual_to_broker_weight_cap: 1.0

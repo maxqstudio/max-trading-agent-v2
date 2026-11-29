@@ -351,12 +351,19 @@ def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> N
         assert xau_cov["bars"] == 420
 
         # 3. Run Training Ground audit via POST /api/research/run (dry_run=True)
+        def database_dump():
+            import sqlite3
+            with sqlite3.connect(cfg.app.database_path) as conn:
+                return list(conn.iterdump())
+
+        before_dry_run = database_dump()
         run_dry = client.post(
             "/api/research/run",
             headers=headers,
             json={"window_bars": 520, "dry_run": True, "force": False},
         )
         assert run_dry.status_code == 200, run_dry.text
+        assert database_dump() == before_dry_run
         payload = run_dry.json()
         assert payload["status"] == "completed"
         assert payload["audit"]["dl"]["saved"] is False
@@ -374,6 +381,7 @@ def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> N
             json={"window_bars": 520, "dry_run": False, "force": False},
         )
         assert run_save.status_code == 200, run_save.text
+        assert run_save.json()["learning_dataset"]["dataset_id"] == payload["learning_dataset"]["dataset_id"]
         assert not (tmp_path / "snaps" / "dl_champion.npz").exists()
         assert not (tmp_path / "snaps" / "ml_champion.pkl").exists()
 
