@@ -146,13 +146,14 @@ def test_frozen_validation_and_caller_champion_are_never_updated(tmp_path):
     assert store.load(engine.run_id)[2]["policy"] == champion
 
 
-def test_replay_artifacts_refuse_main_agent_database(tmp_path):
+@pytest.mark.parametrize("table", ["snapshots", "bars"])
+def test_replay_artifacts_refuse_main_agent_database(tmp_path, table):
     import sqlite3
     from backend.evolution.replay_store import ReplayStore
 
     path = tmp_path / "active.db"
     with sqlite3.connect(path) as conn:
-        conn.execute("CREATE TABLE snapshots (version TEXT)")
+        conn.execute(f"CREATE TABLE {table} (version TEXT)")
     with pytest.raises(ValueError, match="separate"):
         ReplayStore(path)
 

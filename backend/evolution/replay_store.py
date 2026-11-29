@@ -15,7 +15,7 @@ class ReplayStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if tables & {"kv_state", "snapshots", "experiences", "trades"}:
+            if tables & {"bars", "kv_state", "snapshots", "experiences", "trades"}:
                 raise ValueError("Replay artifacts require a separate database")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
