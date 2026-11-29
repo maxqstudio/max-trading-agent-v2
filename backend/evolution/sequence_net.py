@@ -313,13 +313,16 @@ class SequenceConvNet:
     def save(self, path: str | Path) -> None:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(
-            out,
-            **self.params,
-            meta_trained=np.array([1 if self.trained else 0]),
-            meta_val_acc=np.array([self.last_val_accuracy]),
-            meta_val_hist=np.array(self.val_loss_history or [0.0]),
-        )
+        temporary = out.with_suffix(out.suffix + ".tmp")
+        with temporary.open("wb") as stream:
+            np.savez(
+                stream,
+                **self.params,
+                meta_trained=np.array([1 if self.trained else 0]),
+                meta_val_acc=np.array([self.last_val_accuracy]),
+                meta_val_hist=np.array(self.val_loss_history or [0.0]),
+            )
+        temporary.replace(out)
 
     def load(self, path: str | Path) -> bool:
         p = Path(path)

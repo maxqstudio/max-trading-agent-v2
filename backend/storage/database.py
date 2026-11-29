@@ -114,6 +114,32 @@ CREATE TABLE IF NOT EXISTS equity_curve (
     daily_dd_pct REAL NOT NULL,
     event_label TEXT DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS experiences (
+    exp_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    book TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    regime TEXT NOT NULL,
+    side TEXT NOT NULL,
+    open_time INTEGER NOT NULL,
+    close_time INTEGER NOT NULL,
+    pnl_r REAL NOT NULL,
+    pnl_money REAL NOT NULL,
+    mae_r REAL NOT NULL,
+    mfe_r REAL NOT NULL,
+    spread_points REAL NOT NULL,
+    ml_confidence REAL NOT NULL,
+    dl_confidence REAL NOT NULL,
+    exit_reason TEXT NOT NULL,
+    features_json TEXT NOT NULL,
+    label INTEGER NOT NULL,
+    source_weight REAL NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exp_source_ts ON experiences(source, open_time DESC);
+CREATE INDEX IF NOT EXISTS idx_exp_ts ON experiences(open_time DESC);
 """
 
 
@@ -145,27 +171,31 @@ class Database:
     async def save_bars(self, bars: list[Bar]) -> None:
         if not bars:
             return
-        await self.conn.executemany(
-            """
-            INSERT OR REPLACE INTO bars
-            (symbol, timeframe, timestamp, open, high, low, close, volume, spread_points)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    b.symbol,
-                    b.timeframe,
-                    b.timestamp,
-                    b.open,
-                    b.high,
-                    b.low,
-                    b.close,
-                    b.volume,
-                    b.spread_points,
+        # One SQLite statement per batch avoids reacquiring the Python GIL for every bind/step.
+        for start in range(0, len(bars), 100):
+            batch = bars[start:start + 100]
+            values = [
+                value
+                for b in batch
+                for value in (
+                    b.symbol, b.timeframe, b.timestamp, b.open, b.high, b.low,
+                    b.close, b.volume, b.spread_points,
                 )
-                for b in bars
-            ],
-        )
+            ]
+            placeholders = ",".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(batch))
+            await self.conn.execute(
+                f"""
+                INSERT INTO bars (symbol, timeframe, timestamp, open, high, low, close, volume, spread_points)
+                VALUES {placeholders}
+                ON CONFLICT (symbol, timeframe, timestamp) DO UPDATE SET
+                    open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close,
+                    volume=excluded.volume, spread_points=excluded.spread_points
+                WHERE (bars.open, bars.high, bars.low, bars.close, bars.volume, bars.spread_points)
+                   IS NOT (excluded.open, excluded.high, excluded.low, excluded.close,
+                           excluded.volume, excluded.spread_points)
+                """,
+                values,
+            )
         await self.conn.commit()
 
     async def load_recent_bars(self, symbol: str, timeframe: str = "M1", limit: int = 500) -> list[Bar]:
@@ -197,8 +227,18 @@ class Database:
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
-    async def save_trade(self, trade: TradeRecord) -> None:
-        await self.conn.execute(
+    async def save_trade(self, trade: TradeRecord, *, experience: tuple[Any, ...] | None = None) -> None:
+        if experience is None:
+            await self._write_trade(self.conn, trade)
+            await self.conn.commit()
+            return
+        async with aiosqlite.connect(str(self.db_path)) as conn:
+            await self._write_trade(conn, trade)
+            await conn.execute(self._INSERT_EXPERIENCE, experience)
+            await conn.commit()
+
+    async def _write_trade(self, conn: aiosqlite.Connection, trade: TradeRecord) -> None:
+        await conn.execute(
             """
             INSERT OR REPLACE INTO trades (
                 trade_id, ticket, is_shadow, version_id, symbol, strategy_id, regime, side,
@@ -237,7 +277,6 @@ class Database:
                 trade.rl_exit_trace,
             ),
         )
-        await self.conn.commit()
 
     async def list_trades(
         self,
@@ -247,9 +286,13 @@ class Database:
         version_id: str | None = None,
         exclude_version_id: str | None = None,
         exclude_version_prefix: str | None = None,
+        max_close_time: int | None = None,
     ) -> list[TradeRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        if max_close_time is not None:
+            clauses.append("open_time <= ? AND close_time <= ?")
+            params.extend((max_close_time, max_close_time))
         if version_id is not None:
             clauses.append("version_id = ?")
             params.append(version_id)
@@ -345,6 +388,22 @@ class Database:
         )
         await self.conn.commit()
 
+    async def save_gate_state(
+        self, snapshots: list[ChampionSnapshot], candidate: ChallengerCandidate | None = None,
+    ) -> None:
+        """Commit the active Champion pointer and its candidate transition together."""
+        async with aiosqlite.connect(str(self.db_path)) as conn:
+            await conn.executemany(
+                "INSERT OR REPLACE INTO snapshots (version_id, created_at_ms, status, payload_json) VALUES (?, ?, ?, ?)",
+                [(snap.version_id, snap.created_at_ms, snap.status, snap.model_dump_json()) for snap in snapshots],
+            )
+            if candidate is not None:
+                await conn.execute(
+                    "INSERT OR REPLACE INTO challengers (version_id, created_at_ms, status, payload_json) VALUES (?, ?, ?, ?)",
+                    (candidate.version_id, candidate.created_at_ms, candidate.status, candidate.model_dump_json()),
+                )
+            await conn.commit()
+
     async def list_snapshots(self) -> list[ChampionSnapshot]:
         cur = await self.conn.execute("SELECT payload_json FROM snapshots ORDER BY created_at_ms DESC")
         rows = await cur.fetchall()
@@ -407,3 +466,70 @@ class Database:
         )
         rows = await cur.fetchall()
         return [dict(r) for r in reversed(rows)]
+
+    _INSERT_EXPERIENCE = """
+        INSERT OR REPLACE INTO experiences (
+            exp_id, source, book, symbol, strategy_id, regime, side,
+            open_time, close_time, pnl_r, pnl_money, mae_r, mfe_r,
+            spread_points, ml_confidence, dl_confidence, exit_reason,
+            features_json, label, source_weight, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+    async def save_experience(self, row: tuple[Any, ...]) -> None:
+        await self.conn.execute(self._INSERT_EXPERIENCE, row)
+        await self.conn.commit()
+
+    async def replace_backtest_experiences(self, rows: list[tuple[Any, ...]]) -> None:
+        async with aiosqlite.connect(str(self.db_path)) as conn:
+            await conn.execute("DELETE FROM experiences WHERE source = 'BACKTEST' AND book = 'training_ground'")
+            await conn.executemany(self._INSERT_EXPERIENCE, rows)
+            await conn.commit()
+
+    async def list_experiences(
+        self,
+        *,
+        sources: list[str] | None = None,
+        with_features_only: bool = False,
+        train_cut: int | None = None,
+        limit: int = 5000,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if sources:
+            placeholders = ",".join("?" for _ in sources)
+            clauses.append(f"source IN ({placeholders})")
+            params.extend(sources)
+        if with_features_only:
+            clauses.append("features_json != '[]' AND features_json != ''")
+        if train_cut is not None:
+            clauses.append("open_time <= ? AND close_time <= ? AND close_time >= open_time")
+            params.extend((train_cut, train_cut))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        cur = await self.conn.execute(
+            f"SELECT * FROM experiences {where} ORDER BY open_time DESC, exp_id DESC LIMIT ?",
+            params,
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    async def get_experience_stats(self) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT
+                source,
+                COUNT(*) AS total,
+                SUM(CASE WHEN features_json != '[]' AND features_json != '' THEN 1 ELSE 0 END) AS with_features,
+                SUM(CASE WHEN label = 1 THEN 1 ELSE 0 END) AS wins,
+                AVG(pnl_r) AS avg_r,
+                AVG(source_weight) AS weight,
+                MIN(open_time) AS min_ts,
+                MAX(open_time) AS max_ts
+            FROM experiences
+            GROUP BY source
+            ORDER BY source
+            """
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]

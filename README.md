@@ -72,3 +72,11 @@ Tuned for M1 scalping (`supervisor:` in `config/default.yaml`):
 - **No secrets in git.** `.env`, compiled `.ex5` files and key files are git-ignored; empty or placeholder tokens are rejected; CI runs gitleaks on every push/PR. Optional local hook: `pip install pre-commit && pre-commit install`.
 
 See [mql5/README_MT5_SETUP.md](mql5/README_MT5_SETUP.md) for detailed MT5 configuration and [config/default.yaml](config/default.yaml) for risk, shields, and evolution settings.
+
+## Training Ground and Evolution
+
+MT5 backfill and CSV imports feed the same M1 `bars` table. Training Ground replays the bars into `experiences` as `BACKTEST` (0.30×). The four Paper books write `PAPER` (0.85×), the Challenger arenas write `SHADOW` (0.85×), and EA 2.22 supplies confirmed broker closes for `LIVE` (1.00×). Paper, Shadow, and MT5 capture model features at entry. Legacy journal records without entry features remain available in the journal.
+
+Evolution uses closed bars for the 1D-CNN and labeled experiences for the ML meta-labeler. It multiplies each source weight by exponential recency decay. Both trade timestamps must fall within the training cutoff. Model selection uses a separate window from the final OOS and Monte Carlo gate.
+
+Run Training Ground or Evolution from the dashboard to stage eligible candidates. Passing OOS and Monte Carlo opens Shadow Arena. A candidate that passes Shadow Arena becomes `PENDING_APPROVAL` for the operator. Promotion and rollback switch the versioned configuration and DL/ML bundle together. The offline CLI produces the audit report. Simulator runs use separate database and snapshot paths.

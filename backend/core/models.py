@@ -101,6 +101,7 @@ class TickSnapshot(BaseModel):
 
 class LivePosition(BaseModel):
     ticket: int
+    position_id: int = 0
     client_order_id: str = ""
     symbol: str
     side: Side
@@ -185,12 +186,23 @@ class CalendarEvent(BaseModel):
     impact: str = "HIGH"
 
 
+class BrokerClose(BaseModel):
+    position_id: int = Field(gt=0)
+    open_time: int | None = Field(default=None, gt=0)
+    close_time: int = Field(gt=0)
+    exit_price: float = Field(gt=0, allow_inf_nan=False)
+    pnl_money: float = Field(allow_inf_nan=False)
+    commission: float = Field(allow_inf_nan=False)
+    exit_reason: str = "BROKER_CLOSE"
+
+
 class BridgeSyncRequest(BaseModel):
     account: AccountState
     ticks: list[TickSnapshot] = Field(default_factory=list)
     closed_bars: list[Bar] = Field(default_factory=list)
     history_bars: list[Bar] = Field(default_factory=list)  # Startup backfill: stored & buffered, never traded live
     positions: list[LivePosition] = Field(default_factory=list)
+    broker_closes: list[BrokerClose] | None = None
     symbol_specs: list[SymbolSpec] = Field(default_factory=list)
     acks: list[OrderAck] = Field(default_factory=list)
     hard_guard: MQLHardGuardTelemetry | None = None
@@ -202,6 +214,7 @@ class BridgeSyncRequest(BaseModel):
 
 
 class BridgeSyncResponse(BaseModel):
+    pending_close_ids: list[int] = Field(default_factory=list)
     commands: list[OrderCommand] = Field(default_factory=list)
     server_time_ms: int = Field(default_factory=utc_now_ms)
     paused: bool = False
@@ -274,6 +287,8 @@ class TradeRecord(BaseModel):
     bandit_weight: float = 0.25
     exit_reason: str = "TP"
     rl_exit_trace: str = "HOLD"
+    entry_features: list[float] = Field(default_factory=list, exclude=True)
+    broker_verified: bool = Field(default=False, exclude=True)
 
 
 class ParameterPatch(BaseModel):

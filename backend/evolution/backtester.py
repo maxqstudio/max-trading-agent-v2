@@ -16,7 +16,7 @@ from backend.core.models import (
 from backend.engine.filters import TREND_STRATEGIES, htf_bucket
 from backend.evolution.meta_labeler import CalibratedMetaLabeler, effective_ml_cutoff
 from backend.evolution.sequence_net import SequenceConvNet
-from backend.features.dataset import build_sequence_tensor, extract_meta_features
+from backend.features.dataset import META_FEATURE_NAMES, build_sequence_tensor, extract_meta_features
 from backend.features import ichimoku
 from backend.features.daylevels import prev_day_series
 from backend.features.structure import structure_context
@@ -252,7 +252,7 @@ class CausalBacktester:
                         sl_price=round(sl, spec.digits),
                         tp_price=round(tp, spec.digits),
                         open_time=fill_bar.timestamp,
-                        close_time=bars[exit_bar_idx].timestamp,
+                        close_time=bars[exit_bar_idx].timestamp + 60,
                         pnl_money=round(pnl_money, 2),
                         pnl_r=round(net_r, 4),
                         mae_r=round(mae_r, 4),
@@ -274,7 +274,7 @@ class CausalBacktester:
                 i = exit_bar_idx + 1
 
         metrics = self._summarize_metrics(trades, equity, max_dd_pct)
-        x_arr = np.stack(meta_x, axis=0) if meta_x else np.empty((0, 24), dtype=np.float64)
+        x_arr = np.stack(meta_x, axis=0) if meta_x else np.empty((0, len(META_FEATURE_NAMES)), dtype=np.float64)
         y_arr = np.array(meta_y, dtype=np.int64) if meta_y else np.empty((0,), dtype=np.int64)
         return metrics, trades, (x_arr, y_arr)
 

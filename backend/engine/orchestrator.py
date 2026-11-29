@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from concurrent.futures import ProcessPoolExecutor
+from copy import deepcopy
+from functools import partial
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -32,6 +37,7 @@ from backend.core.models import (
 )
 from backend.evolution.bandit import ContextualBanditRL
 from backend.evolution.champion_gate import ChampionChallengerGate
+from backend.evolution.experience_hub import UnifiedExperienceHub
 from backend.evolution.llm_reflector import LLMReflectionAnalyst
 from backend.llm.router import LLMRouter
 from backend.engine.exit_policy import NetTake, ProfitLock, evaluate, net_take, stage_stop
@@ -41,6 +47,7 @@ from backend.engine.hitrun_stop import Ghost, HitRunArm, HitRunPlan, HitRunTuner
 from backend.engine.supervisor import SupervisorSettings, TradeSupervisor, build_context, price_drifted, scale_volume
 from backend.evolution.meta_labeler import CalibratedMetaLabeler, effective_ml_cutoff
 from backend.evolution.optimizer import PurgedWalkForwardOptimizer
+from backend.evolution.pretrain import build_training_audit
 from backend.evolution.rl_exit_agent import RLExitAgent
 from backend.evolution.sequence_net import SequenceConvNet
 from backend.features.dataset import build_sequence_tensor, extract_meta_features
@@ -80,6 +87,7 @@ class ShadowPosition:
     session: str = ""
     ichi_m15: int = 0  # M15 Ichimoku checklist score signed with the trade (-5..+5)
     tp_stages: list[float] = field(default_factory=list)  # staged targets before tp (Normal and No Veto books)
+    entry_features: list[float] = field(default_factory=list)
 
 
 PAPER_VERSION = "PAPER"  # Normal book (kept for journal compatibility)
@@ -157,6 +165,7 @@ class TradingOrchestrator:
         self.llm = llm_router if llm_router is not None else LLMRouter.from_env(".env")
         self.env = env
         self.db = db
+        self.experiences = UnifiedExperienceHub(db)
 
         # Core state & specs
         self.specs: dict[str, SymbolSpec] = {
@@ -207,6 +216,10 @@ class TradingOrchestrator:
             trail_trigger_r=config.ai.rl_exit_trail_trigger_r,
         )
         self.optimizer = PurgedWalkForwardOptimizer()
+        self.training_executor: ProcessPoolExecutor | None = None
+        self._research_task: asyncio.Task | None = None
+        self._research_job: dict[str, Any] | None = None
+        self.training_phase: str | None = None
         self.reflector = LLMReflectionAnalyst(env, router=self.llm)
         self.supervisor = TradeSupervisor(self.llm, _supervisor_settings(config))
         self._supervising: set[str] = set()
@@ -232,13 +245,13 @@ class TradingOrchestrator:
             k: PaperBook(equity=config.paper.start_equity) for k in PAPER_BOOKS
         }
         self._tracking_sig: tuple[int, ...] = ()
-        self.shadow_suite: StrategySuite = StrategySuite.from_config(config)
+        self.shadow_suite: StrategySuite | None = None
 
         # Async callbacks / subscribers (Telegram + WebSocket)
         self.ws_clients: set[Any] = set()
         self.alert_callback: Any | None = None
         self.evolution_running: bool = False
-        self.research_running: bool = False
+        self._champion_lock = asyncio.Lock()
         self.last_research_audit: dict[str, Any] | None = None
         self._warmup_triggered: bool = False
         self._brief_refreshing: bool = False
@@ -320,18 +333,22 @@ class TradingOrchestrator:
         for ev in reversed(saved_decs):
             self.recent_decisions.appendleft(ev)
 
-        active_ver = self.gate.active_snapshot.version_id
-        dl_ver_path, ml_ver_path = self._version_model_paths(active_ver)
-        if not self.dl_net.load(dl_ver_path):
-            self.dl_net.load(f"{self.config.app.snapshots_dir}/dl_champion.npz")
-            if self.dl_net.trained:
-                self.dl_net.save(dl_ver_path)
-        if not self.ml_labeler.load(ml_ver_path):
-            self.ml_labeler.load(f"{self.config.app.snapshots_dir}/ml_champion.pkl")
-            if self.ml_labeler.trained:
-                self.ml_labeler.save(ml_ver_path)
-        if self.gate.active_challenger is not None:
-            self._load_challenger_models(self.gate.active_challenger.version_id)
+        active_version = self.gate.active_snapshot.version_id
+        self.dl_net, self.ml_labeler = self._read_version_models(active_version)
+        if len(self.gate.snapshots) == 1 and self.gate.active_snapshot.note == "Initial Champion baseline":
+            if not self.dl_net.trained:
+                self.dl_net.load(Path(self.config.app.snapshots_dir) / "dl_champion.npz")
+            if not self.ml_labeler.trained:
+                self.ml_labeler.load(Path(self.config.app.snapshots_dir) / "ml_champion.pkl")
+            self._save_version_models(active_version, self.dl_net, self.ml_labeler)
+        if (candidate := self.gate.active_challenger) is not None:
+            self.shadow_dl_net, self.shadow_ml_labeler = self._read_version_models(candidate.version_id)
+            if candidate.status == "SHADOWING":
+                trades = await self.db.list_trades(
+                    is_shadow=True, version_id=candidate.version_id,
+                    limit=self.config.evolution.shadow_min_trades,
+                )
+                self.gate._shadow_trades_for_challenger = list(reversed(trades[:candidate.shadow_trades]))
         self.last_research_audit = await self.db.get_kv("last_research_audit")
 
     def apply_active_config(self, cfg: TradingConfig) -> None:
@@ -477,19 +494,20 @@ class TradingOrchestrator:
             self.specs,
             self.gate.active_snapshot.version_id,
             now_sec,
+            req.broker_closes,
         )
-        # Persist what we know about open MT5 positions whenever the set changes, so a position
-        # that closes while the bot is off is still recorded on the next start.
-        sig = tuple(sorted(self.order_sm.active_positions))
-        if sig != self._tracking_sig:
-            self._tracking_sig = sig
-            await self.db.set_kv("mt5_tracking", self.order_sm.export_tracking(), now_ms)
-
         # 3. Online learning on every newly closed live trade (RL-1 Bandit + RL-2 Exit + Rollback Guard)
         if closed_trades:
             await self._learn_broker_costs(closed_trades)
         for tr in closed_trades:
-            await self.db.save_trade(tr)
+            if tr.broker_verified:
+                await self.experiences.record(
+                    tr, source="LIVE", book="mt5_demo" if req.account.is_demo else "mt5_real",
+                    features=tr.entry_features, journal=True,
+                )
+                self.order_sm.mark_close_persisted(tr.ticket)
+            else:
+                await self.db.save_trade(tr)
             self._recent_closed.append(tr)
             self.risk.record_trade_outcome(tr.pnl_money, now_sec)
             # With paper on, the bandit and RL exit learn from the "No Veto" book instead, which
@@ -522,12 +540,8 @@ class TradingOrchestrator:
                 f"PnL: {tr.pnl_money:+.2f}$ ({tr.pnl_r:+.2f}R) | Reason: {tr.exit_reason}"
             )
 
-            rolled = self.gate.check_live_rollback_guard(self.account.equity, trade_closed=True)
+            rolled = await self._check_champion_rollback()
             if rolled is not None:
-                self._restore_version_models(rolled.version_id)
-                self.apply_champion_config(self.gate.active_config)
-                for sn in self.gate.snapshots:
-                    await self.db.save_snapshot(sn)
                 await self._log_decision(
                     DecisionEvent(
                         symbol="SYSTEM",
@@ -549,6 +563,13 @@ class TradingOrchestrator:
                 self.buy_pressure[tk.symbol] = max(18, min(84, cur_p + delta))
             await self._update_shadow_positions_on_tick(tk, now_sec)
             await self._update_paper_positions_on_tick(tk, now_sec)
+
+        # Persist what we know about open MT5 positions whenever the set changes, so a position
+        # that closes while the bot is off is still recorded on the next start.
+        sig = tuple(sorted(self.order_sm.active_positions))
+        if sig != self._tracking_sig:
+            await self.db.set_kv("mt5_tracking", self.order_sm.export_tracking(), now_ms)
+            self._tracking_sig = sig
 
         # 4b. Ingest startup historical backfill bars (buffer & DB only — never fire live trades on old bars!)
         if req.history_bars:
@@ -612,7 +633,12 @@ class TradingOrchestrator:
         if self.ws_clients:
             asyncio.create_task(self.broadcast_state())
 
+        live_ids = {position.ticket for position in req.positions}
         return BridgeSyncResponse(
+            pending_close_ids=[
+                meta.position_id for ticket, meta in self.order_sm.active_positions.items()
+                if ticket not in live_ids and meta.position_id
+            ],
             commands=commands,
             server_time_ms=now_ms,
             paused=self.risk.paused,
@@ -698,6 +724,7 @@ class TradingOrchestrator:
             "session": session_of(bar.timestamp, self.server_offset_sec),
             "ichi_m15": int(ichi_m15 * side_sign),
         }
+        entry_features = feat_vec.tolist()
         ml_prob = self.ml_labeler.predict_win_probability(feat_vec)
         dl_align = dl_pred.prob_up if best_sig.side == Side.BUY else dl_pred.prob_down
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -757,7 +784,7 @@ class TradingOrchestrator:
             # Every risk-approved setup, before (and regardless of) the supervisor & entry filters (both Normal & Hit & Run).
             await self._open_paper_position(
                 sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts,
-                books=RAW_BOOKS, veto="PENDING" if reviewed else "NONE", context=entry_ctx,
+                books=RAW_BOOKS, veto="PENDING" if reviewed else "NONE", context=entry_ctx, entry_features=entry_features,
             )
         # Direction, regime and session filters: after the No Veto books, so they keep seeing every setup.
         block = self._entry_filter(entry_ctx, strategy_id=best_sig.strategy_id, regime=assess.regime.value)
@@ -815,7 +842,7 @@ class TradingOrchestrator:
                     )
                     return
                 risk_dec.volume = new_vol
-            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note)
+            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note, entry_features=entry_features)
             return
         if per_trade_llm:
             if sym in self._supervising:
@@ -843,17 +870,18 @@ class TradingOrchestrator:
             )
             self.active_thought = f"{sym} {best_sig.side.value} via {best_sig.strategy_id} — waiting for supervisor"
             task = asyncio.create_task(
-                self._supervise_then_finalize(ctx, sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms)
+                self._supervise_then_finalize(ctx, sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, entry_features=entry_features)
             )
             self._supervisor_tasks.add(task)
             task.add_done_callback(self._supervisor_tasks.discard)
             return
 
-        await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms)
+        await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, entry_features=entry_features)
 
     async def _supervise_then_finalize(
         self, ctx: str, sym: str, best_sig: Any, risk_dec: Any, assess: Any, spec: SymbolSpec,
         ml_prob: float, dl_align: float, b_weight: float, spread_pts: float, lat_ms: float,
+        *, entry_features: list[float] | None = None,
     ) -> None:
         try:
             verdict = await self.supervisor.review(ctx)
@@ -901,7 +929,7 @@ class TradingOrchestrator:
                                       side=best_sig.side.value, message=f"Price moved >{self.config.supervisor.max_price_drift_atr} ATR against entry while reviewing{note}")
                     )
                     return
-            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note)
+            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note, entry_features=entry_features)
         except Exception as exc:  # never let a background review crash the engine
             await self._log_decision(
                 DecisionEvent(symbol=sym, category="BLOCK", tag="SUPERVISOR ERROR", message=str(exc)[:200])
@@ -912,10 +940,11 @@ class TradingOrchestrator:
     async def _finalize_entry(
         self, sym: str, best_sig: Any, risk_dec: Any, assess: Any, spec: SymbolSpec,
         ml_prob: float, dl_align: float, b_weight: float, spread_pts: float, lat_ms: float, note: str = "",
+        *, entry_features: list[float] | None = None,
     ) -> None:
         tick = self.ticks.get(sym)
         if self.config.paper.enabled:
-            await self._open_paper_position(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts, books=VETOED_BOOKS)
+            await self._open_paper_position(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts, books=VETOED_BOOKS, entry_features=entry_features)
         # In SHADOW_ONLY mode, log & skip real MT5 dispatch
         if self.config.app.trading_mode == TradingMode.SHADOW_ONLY:
             await self._log_decision(
@@ -971,6 +1000,7 @@ class TradingOrchestrator:
             bandit_weight=b_weight,
             spread_at_entry=spread_pts,
             exit_style=style,
+            entry_features=entry_features,
             time_stop_bars=ts_bars,
             tp_stages=self._stages_inside(best_sig, best_sig.entry_price, risk_dec.adjusted_tp) if style != "hitrun" else [],
         )
@@ -1017,6 +1047,7 @@ class TradingOrchestrator:
         self, sym: str, sig: Any, risk_dec: Any, assess: Any, spec: SymbolSpec,
         ml_prob: float, dl_align: float, spread_pts: float,
         books: tuple[str, ...] = VETOED_BOOKS, veto: str = "", context: dict[str, Any] | None = None,
+        *, entry_features: list[float] | None = None,
     ) -> None:
         """Fill a trade virtually at bid/ask in the given paper books (one position per symbol)."""
         ctx = context or {}
@@ -1054,6 +1085,7 @@ class TradingOrchestrator:
                 dl_conf=dl_align,
                 spread_pts=spread_pts,
                 version_id=PAPER_BOOKS[name],
+                entry_features=list(entry_features or []),
                 volume=p_vol,
                 veto=veto if name == "raw" else "",
                 time_stop_bars=p_ts,
@@ -1296,49 +1328,49 @@ class TradingOrchestrator:
             timed_out = now_sec - p.open_time >= self.config.paper.max_hold_min * 60
             if not (action == "CLOSE" or hit_sl or hit_tp or timed_out):
                 continue
-            book.positions.pop(tk.symbol, None)
-            changed = True
             # All paper books pay the same round-trip commission so every comparison is fair (including Net R).
             exit_px = self._paper_exit_px(p, px)
             pnl = round(self._paper_money(p, exit_px) - self._net_take(p.symbol).commission_per_lot * p.volume, 2)
             exit_r = ((exit_px - p.entry_price) if p.side == Side.BUY else (p.entry_price - exit_px)) / max(p.risk_dist, 1e-12)
             net_r = round(exit_r - (comm_px / max(p.risk_dist, 1e-12)), 4)
-            book.equity = round(book.equity + pnl, 2)
-            self.exit_selector.record(name, p.symbol, p.regime.value, net_r)
-            if name == "raw":
-                await self._learn_from_unvetoed(p, net_r, pnl, now_sec)
             in_profit_stop = hit_sl and cur_r > 0
             reason = close_reason or (
                 "TP" if hit_tp else "TAKE" if action == "CLOSE" else "LOCK" if in_profit_stop
                 else "SL" if hit_sl else "TIME_EXPIRY"
             )
-            await self.db.save_trade(
-                TradeRecord(
-                    is_shadow=False,
-                    version_id=PAPER_BOOKS[name],
-                    symbol=p.symbol,
-                    strategy_id=p.strategy_id,
-                    regime=p.regime,
-                    side=p.side,
-                    volume=p.volume,
-                    entry_price=p.entry_price,
-                    exit_price=round(exit_px, spec.digits if spec else 5),
-                    sl_price=p.sl,
-                    tp_price=p.tp,
-                    open_time=p.open_time,
-                    close_time=now_sec,
-                    pnl_money=pnl,
-                    commission=-round(self._net_take(p.symbol).commission_per_lot * p.volume, 2),
-                    slippage_points=self.paper_costs(p.symbol)["slippage_points"],
-                    pnl_r=net_r,
-                    mae_r=round(p.mae_r, 4),
-                    mfe_r=round(p.mfe_r, 4),
-                    spread_at_entry=p.spread_pts,
-                    ml_confidence=p.ml_conf,
-                    dl_confidence=p.dl_conf,
-                    exit_reason=reason,
-                )
+            trade = TradeRecord(
+                is_shadow=False,
+                version_id=PAPER_BOOKS[name],
+                trade_id=f"{PAPER_BOOKS[name]}-{p.symbol}-{p.open_time}",
+                symbol=p.symbol,
+                strategy_id=p.strategy_id,
+                regime=p.regime,
+                side=p.side,
+                volume=p.volume,
+                entry_price=p.entry_price,
+                exit_price=round(exit_px, spec.digits if spec else 5),
+                sl_price=p.sl,
+                tp_price=p.tp,
+                open_time=p.open_time,
+                close_time=now_sec,
+                pnl_money=pnl,
+                commission=-round(self._net_take(p.symbol).commission_per_lot * p.volume, 2),
+                slippage_points=self.paper_costs(p.symbol)["slippage_points"],
+                pnl_r=net_r,
+                mae_r=round(p.mae_r, 4),
+                mfe_r=round(p.mfe_r, 4),
+                spread_at_entry=p.spread_pts,
+                ml_confidence=p.ml_conf,
+                dl_confidence=p.dl_conf,
+                exit_reason=reason,
             )
+            await self.experiences.record(trade, source="PAPER", book=name, features=p.entry_features, journal=True)
+            changed = True
+            book.positions.pop(tk.symbol, None)
+            book.equity = round(book.equity + pnl, 2)
+            self.exit_selector.record(name, p.symbol, p.regime.value, net_r)
+            if name == "raw":
+                await self._learn_from_unvetoed(p, net_r, pnl, now_sec)
             await self._log_decision(
                 DecisionEvent(
                     symbol=p.symbol,
@@ -1796,7 +1828,9 @@ class TradingOrchestrator:
         if sym in self.shadow_positions and sym in self.shadow_raw_positions:
             return
         cand = self.gate.active_challenger
-        shadow_cfg = TradingConfig.model_validate(cand.config_snapshot) if cand else self.config
+        if cand is None or cand.status != "SHADOWING" or self.shadow_suite is None:
+            return
+        shadow_cfg = TradingConfig.model_validate(cand.config_snapshot)
         sigs = self.shadow_suite.scan_all(sym, bars, snap, regime, context={"prev_day": prev_day, "htf_m15": htf[0], "htf_h1": htf[1]})
         if not sigs:
             return
@@ -1830,7 +1864,7 @@ class TradingOrchestrator:
         if ml_p < effective_ml_cutoff(shadow_cfg.ai.ml_min_probability, sig_rr):
             return
 
-        base_ver = cand.version_id if cand else f"{self.config.app.version}-shadow"
+        base_ver = cand.version_id
         stages = self._stages_inside(best, entry, best.tp_price)
         changed = False
 
@@ -1847,10 +1881,11 @@ class TradingOrchestrator:
                 risk_dist=risk_d,
                 open_time=now_sec,
                 ml_conf=ml_p,
-                dl_conf=dl_pred.prob_up if best.side == Side.BUY else dl_pred.prob_down,
+                dl_conf=sh_dl_pred.prob_up if best.side == Side.BUY else sh_dl_pred.prob_down,
                 spread_pts=spread_pts,
                 volume=1.0,
                 version_id=f"{base_ver}-raw",
+                entry_features=feat.tolist(),
                 tp_stages=list(stages),
             )
             changed = True
@@ -1886,10 +1921,11 @@ class TradingOrchestrator:
                         risk_dist=risk_d,
                         open_time=now_sec,
                         ml_conf=ml_p,
-                        dl_conf=dl_pred.prob_up if best.side == Side.BUY else dl_pred.prob_down,
+                        dl_conf=sh_dl_pred.prob_up if best.side == Side.BUY else sh_dl_pred.prob_down,
                         spread_pts=spread_pts,
                         volume=round(size_mult, 2),
                         version_id=base_ver,
+                        entry_features=feat.tolist(),
                         tp_stages=list(stages),
                     )
                     changed = True
@@ -1939,22 +1975,17 @@ class TradingOrchestrator:
             if not (hit_sl or hit_tp or timed_out):
                 continue
 
-            pos_map.pop(tk.symbol, None)
-            arena_changed = True
             comm_r = (comm_px / max(spos.risk_dist, 1e-12)) if comm_px > 0 else 0.04
             net_r = cur_r - comm_r
             size_scale = spos.volume if 0.05 <= spos.volume <= 1.0 else 1.0
             base_eq = self.shadow_raw_equity if is_raw else self.shadow_equity
             risk_money = base_eq * (self.config.risk.risk_per_trade_pct / 100.0) * size_scale
             pnl = round(risk_money * net_r, 2)
-            if is_raw:
-                self.shadow_raw_equity = round(self.shadow_raw_equity + pnl, 2)
-            else:
-                self.shadow_equity = round(self.shadow_equity + pnl, 2)
             in_profit_stop = hit_sl and cur_r > 0
             tr = TradeRecord(
                 is_shadow=True,
                 version_id=spos.version_id,
+                trade_id=f"SHADOW-{spos.version_id}-{spos.symbol}-{spos.open_time}",
                 symbol=spos.symbol,
                 strategy_id=spos.strategy_id,
                 regime=spos.regime,
@@ -1975,28 +2006,41 @@ class TradingOrchestrator:
                 dl_confidence=spos.dl_conf,
                 exit_reason="TP" if hit_tp else ("LOCK" if in_profit_stop else ("SL" if hit_sl else "TIME_EXPIRY")),
             )
-            await self.db.save_trade(tr)
+            await self.experiences.record(
+                tr, source="SHADOW", book="shadow_raw" if is_raw else "shadow", features=spos.entry_features, journal=True,
+            )
+            pos_map.pop(tk.symbol, None)
+            arena_changed = True
+            if is_raw:
+                self.shadow_raw_equity = round(self.shadow_raw_equity + pnl, 2)
+            else:
+                self.shadow_equity = round(self.shadow_equity + pnl, 2)
             if not is_raw:
-                transition = self.gate.record_shadow_trade(tr)
-                if transition and self.gate.active_challenger:
-                    await self.db.save_challenger(self.gate.active_challenger)
+                async with self._champion_lock:
+                    candidate = self.gate.active_challenger
+                    if candidate and candidate.status == "SHADOWING" and candidate.version_id == tr.version_id:
+                        gate = deepcopy(self.gate)
+                        updated = gate.active_challenger
+                        transition = gate.record_shadow_trade(tr)
+                        await self.db.save_challenger(updated)
+                        self.gate = gate
+                    else:
+                        transition = None
                 if transition == "PENDING_APPROVAL":
                     await self._notify("Challenger passed Live Shadow Arena! Ready for /approve on Dashboard or Telegram.")
-                elif transition == "AUTO_PROMOTED":
-                    self._activate_challenger_models(self.gate.active_snapshot.version_id)
-                    self.apply_champion_config(self.gate.active_config)
-                    for sn in self.gate.snapshots:
-                        await self.db.save_snapshot(sn)
-                    await self._notify(f"Challenger AUTO-PROMOTED to Champion {self.gate.active_snapshot.version_id} (config + DL/ML)!")
 
         if arena_changed:
             await self._save_arena()
 
-    async def _training_bars(self) -> dict[str, list[Bar]]:
+    async def _training_bars(self, limit: int | None = None) -> dict[str, list[Bar]]:
         """Several days of M1 bars per symbol from the database (falls back to the live buffer)."""
-        limit = max(600, self.config.evolution.train_window_bars)
+        if limit is None:
+            limit = max(600, self.config.evolution.train_window_bars)
         out: dict[str, list[Bar]] = {}
-        for sym, buf in self.bars.items():
+        coverage = await self.db.get_bar_coverage("M1")
+        symbols = dict.fromkeys([*self.bars, *(str(row["symbol"]) for row in coverage)])
+        for sym in symbols:
+            buf = self.bars.get(sym, ())
             stored = await self.db.load_recent_bars(sym, "M1", limit=limit)
             live = list(buf)
             if live and stored and live[-1].timestamp > stored[-1].timestamp:
@@ -2006,106 +2050,137 @@ class TradingOrchestrator:
                 out[sym] = bars[-limit:]
         return out
 
-    async def run_evolution_cycle(self) -> dict[str, Any]:
-        self.optimizer.backtester.server_offset_sec = self.server_offset_sec
-        """Full 4-Stage Self-Improvement Cycle: Reflection -> Purged WFO + DL/ML Retrain -> Monte Carlo -> Shadow Gate."""
+    async def _training_compute(self, function, *args, **kwargs):
+        if self.training_executor is None:
+            return await asyncio.to_thread(function, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(
+            self.training_executor, partial(function, *args, **kwargs),
+        )
+
+    async def stop_background_tasks(self) -> None:
+        tasks = self._bg_tasks | self._supervisor_tasks
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def run_evolution_cycle(
+        self, *, window_bars: int | None = None, research: bool = False, dry_run: bool = False,
+        persist_audit: bool = True,
+    ) -> dict[str, Any]:
+        """Replay bars, train once, and submit the evaluated bundle to the Champion Gate."""
         if self.evolution_running:
-            return {"status": "already_running"}
+            return {"status": "already_running", "message": "Training or evolution cycle already in progress"}
+        if self.gate.active_challenger is not None and not research:
+            return {"status": "candidate_in_review", "challenger": self.gate.active_challenger.model_dump(mode="json")}
         self.evolution_running = True
+        self.training_phase = "loading_bars"
         try:
-            bars_map = await self._training_bars()
+            limit = max(300 if research else 600, window_bars or self.config.evolution.train_window_bars)
+            bars_map = await self._training_bars(limit)
             if not bars_map:
                 return {"status": "insufficient_bars", "message": "Need at least 120 closed M1 bars per symbol"}
 
-            recent_trades = await self.db.list_trades(limit=60)
-            reflection = await self.reflector.reflect(recent_trades, self.config)
-            await self.db.save_reflection(reflection)
+            config = self.config
+            champion_version = self.gate.active_snapshot.version_id
+            champion_dl, champion_ml = self.dl_net, self.ml_labeler
+            offset = self.server_offset_sec
+            self.optimizer.backtester.server_offset_sec = offset
+            self.training_phase = "replaying"
+            _, replay_trades, (replay_x, _) = await self._training_compute(
+                self.optimizer.backtester.run, bars_map, config, specs=self.specs.copy(), collect_meta_samples=True,
+            )
+            # Bars use broker server time. The hub and live deal labels use UTC seconds.
+            for trade in replay_trades:
+                trade.open_time -= offset
+                trade.close_time -= offset
+            if not dry_run:
+                await self.experiences.record_replay(replay_trades, replay_x)
 
-            # Run heavy WFO + DL/ML retraining off the event loop so tick handling never stalls
-            wfo = await asyncio.to_thread(
-                self.optimizer.run,
-                bars_map,
-                self.config,
-                reflection.patches,
-                self.specs,
-                self.dl_net,
-                self.ml_labeler,
-                self.config.evolution.param_window_bars,
+            cutoff = self.optimizer.train_cutoff(bars_map) - offset
+            samples = await self.experiences.training_samples(
+                train_cut=cutoff, half_life_days=config.evolution.recency_half_life_days,
+                replay=(replay_trades, replay_x) if dry_run else None,
+            )
+            recent_trades = [] if research else await self.db.list_trades(limit=60, max_close_time=cutoff)
+            reflection = None if research else await self.reflector.reflect(recent_trades, config)
+            self.training_phase = "training_and_validation"
+            wfo = await self._training_compute(
+                self.optimizer.run, bars_map, config, reflection.patches if reflection else None,
+                self.specs.copy(), champion_dl, champion_ml, config.evolution.param_window_bars,
+                ml_samples=samples,
             )
 
-            # Bootstrap cold-start models once if Champion has no trained DL/ML yet.
-            # Otherwise, new DL/ML weights NEVER bypass Shadow Arena: they are staged with the
-            # Challenger bundle and only promoted (or rolled back) atomically alongside config.
-            active_ver = self.gate.active_snapshot.version_id
-            dl_active_path, ml_active_path = self._version_model_paths(active_ver)
-            if not self.dl_net.trained and wfo.dl_decision.get("adopted"):
-                self.dl_net = wfo.trained_dl
-                self.dl_net.save(f"{self.config.app.snapshots_dir}/dl_champion.npz")
-                self.dl_net.save(dl_active_path)
-            if not self.ml_labeler.trained and wfo.ml_decision.get("adopted"):
-                self.ml_labeler = wfo.trained_ml
-                self.ml_labeler.save(f"{self.config.app.snapshots_dir}/ml_champion.pkl")
-                self.ml_labeler.save(ml_active_path)
+            self.training_phase = "saving_results"
+            candidate = None
+            candidate_status = None
+            if not dry_run:
+                async with self._champion_lock:
+                    if self.config.app.trading_mode == TradingMode.SIMULATOR:
+                        candidate_status = "SIMULATOR_AUDIT"
+                    elif self.gate.active_challenger is not None:
+                        candidate_status = "CANDIDATE_IN_REVIEW"
+                    elif self.gate.active_snapshot.version_id != champion_version or self.config is not config:
+                        candidate_status = "CHAMPION_CHANGED"
+                    elif not (wfo.best_patches or wfo.dl_decision.get("adopted") or wfo.ml_decision.get("adopted")):
+                        candidate_status = "NO_CHANGES"
+                    else:
+                        candidate_gate = deepcopy(self.gate)
+                        candidate = candidate_gate.submit_candidate(
+                            candidate_config=wfo.best_config,
+                            patches=wfo.best_patches,
+                            challenger_oos=wfo.challenger_oos,
+                            champion_oos=wfo.champion_oos,
+                            source="HYBRID" if reflection and reflection.patches else "WFO",
+                            reflection_id=reflection.report_id if reflection else None,
+                        )
+                        candidate_status = candidate.status
+                        if candidate.status == "SHADOWING":
+                            self._save_version_models(candidate.version_id, wfo.trained_dl, wfo.trained_ml)
+                        await self.db.save_challenger(candidate)
+                        self.gate = candidate_gate
+                        if candidate.status == "SHADOWING":
+                            self.shadow_suite = StrategySuite.from_config(wfo.best_config)
+                            self.shadow_dl_net = wfo.trained_dl
+                            self.shadow_ml_labeler = wfo.trained_ml
 
-            cand = self.gate.submit_candidate(
-                candidate_config=wfo.best_config,
-                patches=wfo.best_patches,
-                challenger_oos=wfo.challenger_oos,
-                champion_oos=wfo.champion_oos,
-                source="HYBRID" if reflection.patches else "WFO",
-                reflection_id=reflection.report_id,
-            )
-            reflection.gate_status = "IN_SHADOW" if cand.status == "SHADOWING" else "REJECTED"
-            await self.db.save_reflection(reflection)
-            await self.db.save_challenger(cand)
-
-            if cand.status == "SHADOWING":
-                self.shadow_suite = StrategySuite.from_config(wfo.best_config)
-                self.shadow_dl_net = wfo.trained_dl if wfo.trained_dl.trained else self.dl_net
-                self.shadow_ml_labeler = wfo.trained_ml if wfo.trained_ml.trained else self.ml_labeler
-                self._save_version_models(cand.version_id, self.shadow_dl_net, self.shadow_ml_labeler)
-
-            n_bars = {s: len(b) for s, b in bars_map.items()}
-            for name, dec in (("1D-CNN", wfo.dl_decision), ("Meta-labeler", wfo.ml_decision)):
-                staged = dec.get("adopted") and cand.status == "SHADOWING"
-                status_lbl = "STAGED IN SHADOW" if staged else ("ADOPTED (INIT)" if dec.get("adopted") else "KEPT")
-                await self._log_decision(
-                    DecisionEvent(
-                        symbol="EVOLUTION",
-                        category="EVOLUTION",
-                        tag=f"{name} {status_lbl}",
-                        message=(
-                            f"{name}: {status_lbl.lower()}"
-                            f"{' (continued from the champion weights)' if dec.get('warm_start') else ''}. {dec.get('reason', '')}. "
-                            f"Data: {max(n_bars.values())} M1 bars per symbol"
-                        ),
-                    )
-                )
-
-            await self._log_decision(
-                DecisionEvent(
-                    symbol="EVOLUTION",
-                    category="EVOLUTION",
-                    tag=f"WFO {cand.status}",
-                    message=f"{cand.version_id} | OOS PF={cand.oos_metrics.profit_factor:.2f} MC-P95={cand.oos_metrics.mc_p95_dd_pct:.2f}% | {cand.rejection_reason or 'Deployed to Live Shadow Arena'}",
-                )
-            )
-            await self._notify(
-                f"Evolution Cycle Complete ({cand.version_id}): {cand.status}\n"
-                f"OOS PF: {cand.oos_metrics.profit_factor:.2f} | MC P95 DD: {cand.oos_metrics.mc_p95_dd_pct:.2f}%"
-            )
-            return {
+            if reflection is not None:
+                reflection.gate_status = "IN_SHADOW" if candidate_status == "SHADOWING" else "REJECTED"
+                await self.db.save_reflection(reflection)
+            result = {
                 "status": "completed",
-                "challenger": cand.model_dump(mode="json"),
-                "reflection": reflection.model_dump(mode="json"),
+                "challenger_status": candidate_status,
+                "challenger": candidate.model_dump(mode="json") if candidate else None,
+                "reflection": reflection.model_dump(mode="json") if reflection else None,
                 "dl_train": wfo.dl_train_summary,
                 "ml_train": wfo.ml_train_summary,
                 "dl_decision": wfo.dl_decision,
                 "ml_decision": wfo.ml_decision,
-                "training_bars": n_bars,
+                "training_bars": {symbol: len(bars) for symbol, bars in bars_map.items()},
+                "train_cut_utc": cutoff,
             }
+            if research:
+                audit = await self._training_compute(
+                    build_training_audit,
+                    result=wfo, bars_by_symbol=bars_map, config=config, champion_dl=champion_dl,
+                    champion_ml=champion_ml, server_offset_sec=offset, window_bars=limit,
+                    dry_run=dry_run, challenger_status=candidate_status,
+                )
+                audit["train_cut_utc"] = cutoff
+                if persist_audit:
+                    await self.db.set_kv("last_research_audit", audit, utc_now_ms())
+                    self.last_research_audit = audit
+                result["audit"] = audit
+            if candidate is not None:
+                await self._log_decision(DecisionEvent(
+                    symbol="EVOLUTION", category="EVOLUTION", tag=f"WFO {candidate.status}",
+                    message=f"{candidate.version_id} | OOS PF={candidate.oos_metrics.profit_factor:.2f} | "
+                            f"{candidate.rejection_reason or 'Staged in Shadow Arena'}",
+                ))
+                await self._notify(f"Evolution cycle {candidate.version_id}: {candidate.status}")
+            return result
         finally:
             self.evolution_running = False
+            self.training_phase = None
 
     def _version_model_paths(self, version_id: str) -> tuple[str, str]:
         safe = "".join(ch if (ch.isalnum() or ch in ".-_") else "_" for ch in version_id)
@@ -2124,62 +2199,79 @@ class TradingOrchestrator:
         if ml_labeler is not None and ml_labeler.trained:
             ml_labeler.save(ml_p)
 
-    def _load_challenger_models(self, cand_version_id: str) -> None:
-        dl_p, ml_p = self._version_model_paths(cand_version_id)
-        cand_dl = SequenceConvNet()
-        self.shadow_dl_net = cand_dl if cand_dl.load(dl_p) and cand_dl.trained else None
-        cand_ml = CalibratedMetaLabeler()
-        self.shadow_ml_labeler = cand_ml if cand_ml.load(ml_p) and cand_ml.trained else None
-
-    def _activate_challenger_models(self, promoted_version_id: str) -> None:
-        """Promote staged Challenger DL/ML weights atomically into active Champion & persist versioned copies."""
-        if self.shadow_dl_net is not None and self.shadow_dl_net.trained:
-            self.dl_net = self.shadow_dl_net
-        if self.shadow_ml_labeler is not None and self.shadow_ml_labeler.trained:
-            self.ml_labeler = self.shadow_ml_labeler
-        if self.dl_net.trained:
-            self.dl_net.save(f"{self.config.app.snapshots_dir}/dl_champion.npz")
-        if self.ml_labeler.trained:
-            self.ml_labeler.save(f"{self.config.app.snapshots_dir}/ml_champion.pkl")
-        self._save_version_models(promoted_version_id, self.dl_net, self.ml_labeler)
-        self.shadow_dl_net = None
-        self.shadow_ml_labeler = None
-
-    def _restore_version_models(self, version_id: str) -> None:
-        """Restore DL/ML weights belonging to a previous Champion snapshot during rollback."""
-        dl_p, ml_p = self._version_model_paths(version_id)
-        restored_dl = SequenceConvNet()
-        if restored_dl.load(dl_p) and restored_dl.trained:
-            self.dl_net = restored_dl
-            self.dl_net.save(f"{self.config.app.snapshots_dir}/dl_champion.npz")
-        restored_ml = CalibratedMetaLabeler()
-        if restored_ml.load(ml_p) and restored_ml.trained:
-            self.ml_labeler = restored_ml
-            self.ml_labeler.save(f"{self.config.app.snapshots_dir}/ml_champion.pkl")
+    def _read_version_models(self, version_id: str) -> tuple[SequenceConvNet, CalibratedMetaLabeler]:
+        dl_path, ml_path = self._version_model_paths(version_id)
+        dl, ml = SequenceConvNet(), CalibratedMetaLabeler()
+        if Path(dl_path).exists() and not dl.load(dl_path):
+            raise RuntimeError(f"Unable to load DL snapshot {version_id}")
+        if Path(ml_path).exists() and not ml.load(ml_path):
+            raise RuntimeError(f"Unable to load ML snapshot {version_id}")
+        return dl, ml
 
     async def promote_active_challenger(self, note: str = "Approved by operator") -> Any:
-        """Atomically promote a PENDING_APPROVAL Challenger (config + staged DL/ML weights) to Champion."""
-        prev_ver = self.gate.active_snapshot.version_id
-        self._save_version_models(prev_ver, self.dl_net, self.ml_labeler)
-        snap = self.gate.promote_active_challenger(note=note, current_equity=self.account.equity)
-        if snap is None:
-            return None
-        self._activate_challenger_models(snap.version_id)
-        self.apply_champion_config(self.gate.active_config)
-        for s in self.gate.snapshots:
-            await self.db.save_snapshot(s)
-        return snap
+        """Publish the approved config and staged models together."""
+        async with self._champion_lock:
+            gate = deepcopy(self.gate)
+            candidate = gate.active_challenger
+            snapshot = gate.promote_active_challenger(note=note, current_equity=self.account.equity)
+            if snapshot is None:
+                return None
+            dl = self.shadow_dl_net if self.shadow_dl_net is not None else self.dl_net
+            ml = self.shadow_ml_labeler if self.shadow_ml_labeler is not None else self.ml_labeler
+            self._save_version_models(self.gate.active_snapshot.version_id, self.dl_net, self.ml_labeler)
+            self._save_version_models(snapshot.version_id, dl, ml)
+            await self.db.save_gate_state(gate.snapshots, candidate)
+            self.gate = gate
+            self.dl_net, self.ml_labeler = dl, ml
+            self.apply_champion_config(gate.active_config)
+            self.shadow_dl_net = self.shadow_ml_labeler = None
+            self.shadow_suite = None
+            return snapshot
+
+    async def reject_active_challenger(self, reason: str) -> bool:
+        async with self._champion_lock:
+            gate = deepcopy(self.gate)
+            candidate = gate.active_challenger
+            if not gate.reject_active_challenger(reason):
+                return False
+            await self.db.save_challenger(candidate)
+            self.gate = gate
+            self.shadow_dl_net = self.shadow_ml_labeler = None
+            self.shadow_suite = None
+            return True
+
+    async def _commit_rollback(self, gate: ChampionChallengerGate, version_id: str) -> None:
+        dl, ml = self._read_version_models(version_id)
+        candidate = gate.active_challenger
+        if candidate is not None:
+            gate.reject_active_challenger("Champion changed during Shadow Arena")
+        await self.db.save_gate_state(gate.snapshots, candidate)
+        self.gate = gate
+        self.dl_net, self.ml_labeler = dl, ml
+        self.apply_champion_config(gate.active_config)
+        self.shadow_dl_net = self.shadow_ml_labeler = None
+        self.shadow_suite = None
+
+    async def _check_champion_rollback(self) -> Any:
+        async with self._champion_lock:
+            if len(self.gate.snapshots) < 2:
+                return None
+            gate = deepcopy(self.gate)
+            restored = gate.check_live_rollback_guard(self.account.equity, trade_closed=True)
+            if restored is not None:
+                await self._commit_rollback(gate, restored.version_id)
+            else:
+                await self.db.save_snapshot(gate.active_snapshot)
+                self.gate = gate
+            return restored
 
     async def rollback_champion(self, version_id: str, auto: bool = False) -> Any:
-        """Atomically roll back Champion config AND versioned DL/ML weights."""
-        restored = self.gate.rollback_to(version_id, auto=auto)
-        if restored is None:
-            return None
-        self._restore_version_models(restored.version_id)
-        self.apply_champion_config(self.gate.active_config)
-        for s in self.gate.snapshots:
-            await self.db.save_snapshot(s)
-        return restored
+        async with self._champion_lock:
+            gate = deepcopy(self.gate)
+            restored = gate.rollback_to(version_id, auto=auto)
+            if restored is not None:
+                await self._commit_rollback(gate, restored.version_id)
+            return restored
 
     async def get_research_status(self) -> dict[str, Any]:
         """Training Ground / Research Lab status: DB M1 bar coverage, active DL/ML champions, and last OOS audit."""
@@ -2228,7 +2320,12 @@ class TradingOrchestrator:
                     }
                 )
         return {
-            "running": self.research_running or self.evolution_running,
+            "running": self.evolution_running or (
+                self._research_task is not None and not self._research_task.done()
+            ),
+            "phase": self.training_phase,
+            "last_job": self._research_job,
+            "experiences": await self.experiences.get_stats(),
             "window_bars_default": target_bars,
             "recency_half_life_days": self.config.evolution.recency_half_life_days,
             "dl_min_oos_gain": self.config.evolution.dl_min_oos_gain,
@@ -2274,76 +2371,39 @@ class TradingOrchestrator:
             "skipped": parsed.skipped_rows,
         }
 
+    def start_research_job(self, *, window_bars: int | None, dry_run: bool) -> dict[str, Any]:
+        if self.evolution_running or (self._research_task is not None and not self._research_task.done()):
+            return {"status": "already_running", "message": "Training or evolution cycle already in progress"}
+
+        self._research_job = {"status": "running", "window_bars": window_bars, "dry_run": dry_run}
+
+        async def run() -> None:
+            try:
+                result = await self.run_research_pretrain(window_bars=window_bars, dry_run=dry_run)
+                self._research_job = {
+                    **self._research_job,
+                    **{key: result[key] for key in ("status", "message", "challenger_status") if key in result},
+                }
+            except Exception:
+                logging.getLogger(__name__).exception("Training Ground job failed")
+                self._research_job = {
+                    **self._research_job, "status": "failed",
+                    "message": "Training failed. See the backend log for details.",
+                }
+
+        self._research_task = asyncio.create_task(run(), name="training-ground")
+        self._bg_tasks.add(self._research_task)
+        self._research_task.add_done_callback(self._bg_tasks.discard)
+        return {"status": "started"}
+
     async def run_research_pretrain(
         self,
         *,
         window_bars: int | None = None,
         dry_run: bool = False,
-        force: bool = False,
     ) -> dict[str, Any]:
-        """Run offline DL (1D-CNN) + ML (Calibrated Meta-Labeler) backtest pre-training & Scientist OOS Audit."""
-        from backend.evolution.pretrain import run_pretrain_audit
-
-        if self.research_running or self.evolution_running:
-            return {"status": "already_running", "message": "Training or evolution cycle already in progress"}
-
-        self.research_running = True
-        try:
-            limit = max(300, int(window_bars or self.config.evolution.train_window_bars))
-            cov_rows = await self.db.get_bar_coverage("M1")
-            symbols = list(dict.fromkeys([*self.config.instruments.symbols, *(str(r["symbol"]) for r in cov_rows)]))
-            bars_map: dict[str, list[Bar]] = {}
-            for sym in symbols:
-                stored = await self.db.load_recent_bars(sym, "M1", limit=limit)
-                live = list(self.bars.get(sym, ()))
-                if live and stored and live[-1].timestamp > stored[-1].timestamp:
-                    stored += [b for b in live if b.timestamp > stored[-1].timestamp]
-                bars = stored if len(stored) >= len(live) else live
-                if len(bars) >= 120:
-                    bars_map[sym] = bars[-limit:]
-            if not bars_map:
-                return {
-                    "status": "insufficient_bars",
-                    "message": "Need at least 120 closed M1 bars in at least one symbol",
-                }
-
-            res = await asyncio.to_thread(
-                run_pretrain_audit,
-                bars_by_symbol=bars_map,
-                config=self.config,
-                specs=self.specs,
-                champion_dl=self.dl_net if self.dl_net.trained else None,
-                champion_ml=self.ml_labeler if self.ml_labeler.trained else None,
-                server_offset_sec=self.server_offset_sec,
-                window_bars=limit,
-                dry_run=dry_run,
-                force=force,
-                snapshots_dir=self.config.app.snapshots_dir,
-            )
-
-            if not dry_run:
-                if res.dl_saved and res.selected_dl is not None:
-                    self.dl_net = res.selected_dl
-                if res.ml_saved and res.selected_ml is not None:
-                    self.ml_labeler = res.selected_ml
-
-            self.last_research_audit = res.audit
-            await self.db.set_kv("last_research_audit", res.audit, utc_now_ms())
-            await self._log_decision(
-                DecisionEvent(
-                    symbol="RESEARCH",
-                    category="EVOLUTION",
-                    tag="TRAINING GROUND",
-                    message=(
-                        f"DL {res.audit['dl']['status']} ({res.audit['dl']['save_action']}) | "
-                        f"ML {res.audit['ml']['status']} ({res.audit['ml']['save_action']}) | "
-                        f"OOS PF {res.audit['oos_backtest']['profit_factor']:.2f} ({res.audit['oos_backtest']['total_trades']} trades)"
-                    ),
-                )
-            )
-            return {"status": "completed", "audit": res.audit}
-        finally:
-            self.research_running = False
+        """Run the Evolution trainer from Training Ground."""
+        return await self.run_evolution_cycle(window_bars=window_bars, research=True, dry_run=dry_run)
 
     def entry_block_reason(self) -> str | None:
         """Final, non-tunable gate checked right before any OPEN command leaves for MT5."""
@@ -2491,7 +2551,7 @@ class TradingOrchestrator:
             "server_time_ms": now_ms,
             "trading_mode": self.config.app.trading_mode.value,
             "champion_version": self.gate.active_snapshot.version_id,
-            "auto_promote": self.config.app.auto_promote_challenger,
+            "auto_promote": False,
             "paused": self.risk.paused,
             "killed": self.risk.killed,
             "kill_reason": self.kill_state.reason if self.risk.killed else "",

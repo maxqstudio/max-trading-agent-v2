@@ -49,22 +49,9 @@ export const EvolutionView: React.FC<Props> = ({ onToast }) => {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold">Champion vs Shadow Challenger — 4-Stage Anti-Overfit Gate</h2>
-            <p className="text-xs text-[#8A9BB5]">Purged WFO + DL/ML Retrain → 1,000× Monte Carlo Stress → Live Shadow Arena → Promote & Auto-Rollback</p>
+            <p className="text-xs text-[#8A9BB5]">Purged WFO + DL/ML Retrain → 1,000× Monte Carlo Stress → Live Shadow Arena → Operator Approval → Promote & Auto-Rollback</p>
           </div>
           <div className="flex items-center gap-2">
-            <label className="flex items-center gap-2 px-2.5 py-1.5 rounded cockpit-sub text-xs cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(evo?.auto_promote)}
-                onChange={async (e) => {
-                  await api.updateRisk({ auto_promote_challenger: e.target.checked });
-                  onToast(e.target.checked ? 'Auto-Promote ARMED' : 'Manual Approval Mode Active');
-                  load();
-                }}
-                className="accent-[#3B82F6]"
-              />
-              <span className="font-semibold">Auto-Promote</span>
-            </label>
             <button
               disabled={busy || evo?.running}
               onClick={runCycle}

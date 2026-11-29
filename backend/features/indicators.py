@@ -144,17 +144,16 @@ def session_vwap(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, volume
 def bollinger(closes: np.ndarray, period: int = 20, num_std: float = 2.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n = len(closes)
     mid = np.empty(n, dtype=np.float64)
-    upper = np.empty(n, dtype=np.float64)
-    lower = np.empty(n, dtype=np.float64)
-    for i in range(n):
-        start = max(0, i - period + 1)
-        window = closes[start : i + 1]
-        m = float(np.mean(window))
-        s = float(np.std(window))
-        mid[i] = m
-        upper[i] = m + num_std * s
-        lower[i] = m - num_std * s
-    return upper, mid, lower
+    std = np.empty(n, dtype=np.float64)
+    for i in range(min(n, period - 1)):
+        window = closes[:i + 1]
+        mid[i] = window.mean()
+        std[i] = window.std()
+    if n >= period:
+        windows = np.lib.stride_tricks.sliding_window_view(closes, period)
+        mid[period - 1:] = windows.mean(axis=1)
+        std[period - 1:] = windows.std(axis=1)
+    return mid + num_std * std, mid, mid - num_std * std
 
 
 def compute_indicator_snapshot(bars: list[Bar]) -> IndicatorSnapshot | None:

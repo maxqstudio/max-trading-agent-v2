@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from backend.engine.orchestrator import TradingOrchestrator
@@ -16,6 +16,7 @@ class ResearchRunRequest(BaseModel):
     window_bars: int | None = Field(default=None, ge=300, le=100_000)
     dry_run: bool = False
     force: bool = False
+    background: bool = False
 
 
 class ResearchCsvImportRequest(BaseModel):
@@ -29,11 +30,17 @@ def register_research_routes(api: APIRouter, orchestrator: TradingOrchestrator) 
         return await orchestrator.get_research_status()
 
     @api.post("/research/run")
-    async def run_research(req: ResearchRunRequest) -> dict[str, Any]:
+    async def run_research(req: ResearchRunRequest, response: Response) -> dict[str, Any]:
+        if req.force:
+            raise HTTPException(status_code=400, detail="All candidates require Champion Gate approval")
+        if req.background:
+            result = orchestrator.start_research_job(window_bars=req.window_bars, dry_run=req.dry_run)
+            if result["status"] == "started":
+                response.status_code = 202
+            return result
         return await orchestrator.run_research_pretrain(
             window_bars=req.window_bars,
             dry_run=req.dry_run,
-            force=req.force,
         )
 
     @api.post("/research/import-csv")

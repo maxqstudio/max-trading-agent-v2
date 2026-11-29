@@ -11,7 +11,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pretrain_models  # noqa: E402
 from backend.core.models import BacktestMetrics, Bar, MarketRegime, Side, TradeRecord  # noqa: E402
-from backend.storage.database import Database  # noqa: E402
+from backend.storage.database import Database
+from backend.features.dataset import META_FEATURE_NAMES  # noqa: E402
 
 
 def test_parse_mt5_tab_export_strips_broker_suffix_and_skips_bad_rows(tmp_path: Path) -> None:
@@ -129,7 +130,7 @@ def _seed_database(path: Path, bars: list[Bar]) -> None:
 def _fake_backtest_run(self, bars_by_symbol, config, specs=None, dl_net=None, ml_labeler=None, collect_meta_samples=False):
     if collect_meta_samples:
         rng = np.random.default_rng(111 + len(next(iter(bars_by_symbol.values()), [])))
-        x = rng.normal(size=(96, 24))
+        x = rng.normal(size=(96, len(META_FEATURE_NAMES)))
         y = (x[:, 20] + 0.25 * x[:, 17] > 0).astype(np.int64)
         trades = [
             _trade(i, int(datetime(2025, 1, 1, tzinfo=timezone.utc).timestamp()) + i * 60, int(y[i]))
@@ -181,7 +182,7 @@ def _write_test_config(path: Path) -> None:
     )
 
 
-def test_cli_dry_run_and_normal_training_write_only_expected_champions(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_cli_runs_audit_without_writing_champion_models(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.setattr(pretrain_models.CausalBacktester, "run", _fake_backtest_run)
     bars = _synthetic_bars()
     config_path = tmp_path / "training.yaml"
@@ -224,8 +225,8 @@ def test_cli_dry_run_and_normal_training_write_only_expected_champions(tmp_path:
         ]
     ) == 0
     train_report = capsys.readouterr().out
-    assert (live_snapshots / "dl_champion.npz").is_file()
-    assert (live_snapshots / "ml_champion.pkl").is_file()
+    assert not (live_snapshots / "dl_champion.npz").exists()
+    assert not (live_snapshots / "ml_champion.pkl").exists()
     for field in (
         "Train loss",
         "Val loss",
@@ -245,6 +246,51 @@ def test_cli_dry_run_and_normal_training_write_only_expected_champions(tmp_path:
         "per strategy",
     ):
         assert field in train_report
+
+
+async def test_research_job_keeps_running_after_post_and_allows_bridge_sync(tmp_path: Path, monkeypatch) -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.api.routes import create_app
+    from backend.core.config import EnvSettings, TradingConfig
+    from backend.engine.orchestrator import TradingOrchestrator
+    from backend.llm.router import LLMRouter
+
+    config = TradingConfig()
+    config.app.kill_switch_path = str(tmp_path / "kill.json")
+    env = EnvSettings(_env_file=None, control_api_token="c" * 32, bridge_auth_token="b" * 32)
+    db = Database(tmp_path / "research.db")
+    await db.connect()
+    orchestrator = TradingOrchestrator(config, env, db, LLMRouter(resolved=[]))
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def research(**_):
+        entered.set()
+        await finish.wait()
+        return {"status": "completed", "challenger_status": "REJECTED"}
+
+    monkeypatch.setattr(orchestrator, "run_research_pretrain", research)
+    app = create_app(orchestrator)
+    auth = {"X-Control-Token": env.control_api_token}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=auth) as client:
+            response = await client.post("/api/research/run", json={"background": True})
+            assert response.status_code == 202
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=auth) as client:
+            assert (await client.get("/api/research")).json()["running"] is True
+            duplicate = await client.post("/api/research/run", json={"background": True})
+            assert duplicate.json()["status"] == "already_running"
+            bridge = await client.post("/api/bridge/sync", json={"account": {}}, headers={"X-Bridge-Token": env.bridge_auth_token})
+            assert bridge.status_code == 200
+            finish.set()
+            await asyncio.wait_for(orchestrator._research_task, timeout=2)
+            status = (await client.get("/api/research")).json()
+            assert status["running"] is False
+            assert status["last_job"]["status"] == "completed"
+    finally:
+        await orchestrator.stop_background_tasks()
+        await db.close()
 
 
 def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> None:
@@ -316,21 +362,43 @@ def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> N
         assert payload["audit"]["dl"]["saved"] is False
         assert payload["audit"]["ml"]["saved"] is False
         assert not (tmp_path / "snaps" / "dl_champion.npz").exists()
+        assert client.get("/api/research", headers=headers).json()["experiences"]["total"] == 0
 
-        # 4. Run Training Ground gated save (dry_run=False) & verify persisted in GET /api/research
+        force = client.post("/api/research/run", headers=headers, json={"force": True})
+        assert force.status_code == 400
+
+        # 4. Run Training Ground through the gate and verify it cannot activate models.
         run_save = client.post(
             "/api/research/run",
             headers=headers,
             json={"window_bars": 520, "dry_run": False, "force": False},
         )
         assert run_save.status_code == 200, run_save.text
-        assert (tmp_path / "snaps" / "dl_champion.npz").is_file()
-        assert (tmp_path / "snaps" / "ml_champion.pkl").is_file()
+        assert not (tmp_path / "snaps" / "dl_champion.npz").exists()
+        assert not (tmp_path / "snaps" / "ml_champion.pkl").exists()
 
         st_after = client.get("/api/research", headers=headers).json()
         assert st_after["last_audit"] is not None
-        assert st_after["dl_champion"]["trained"] is True
-        assert st_after["ml_champion"]["trained"] is True
+        assert st_after["dl_champion"]["trained"] is False
+        assert st_after["ml_champion"]["trained"] is False
+        assert st_after["experiences"]["with_features"] == 96
+        assert run_save.json()["challenger_status"] == "REJECTED"
+
+        def passing_backtest(*args, **kwargs):
+            metrics, trades, samples = _fake_backtest_run(*args, **kwargs)
+            if not kwargs.get("collect_meta_samples"):
+                metrics.total_trades = 40
+                metrics.profit_factor = 1.8
+                metrics.expectancy_r = 0.4
+            return metrics, trades, samples
+
+        monkeypatch.setattr(CausalBacktester, "run", passing_backtest)
+        staged = client.post("/api/research/run", headers=headers, json={"window_bars": 520}).json()
+        assert staged["challenger_status"] == "SHADOWING"
+        version = staged["challenger"]["version_id"]
+        assert (tmp_path / "snaps" / f"dl_{version}.npz").is_file()
+        assert orch.dl_net.trained is False
+        assert client.post("/api/evolution/approve", headers=headers).status_code == 400
 
         # 5. Verify GET /api/report returns KPIs, breakdowns, leaderboard & OOS benchmark
         now_s = int(datetime.now(timezone.utc).timestamp())

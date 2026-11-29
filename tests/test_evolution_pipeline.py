@@ -3,8 +3,13 @@ from __future__ import annotations
 import numpy as np
 
 from backend.bridge.simulator import SimulatedMT5Bridge
-from backend.core.config import EnvSettings, load_trading_config
-from backend.core.models import BacktestMetrics, MarketRegime, ParameterPatch, RLExitAction, Side, TradeRecord
+from backend.core.config import EnvSettings, TradingConfig, load_trading_config
+from backend.core.models import (
+    AccountState, BacktestMetrics, BridgeSyncRequest, BrokerClose, LivePosition,
+    MarketRegime, OrderAck, OrderAction, OrderCommand, OrderStatus, ParameterPatch,
+    RLExitAction, Side, TradeRecord, utc_now_ms,
+)
+from backend.engine.orchestrator import TradingOrchestrator
 from backend.evolution.backtester import CausalBacktester
 from backend.evolution.bandit import ContextualBanditRL
 from backend.evolution.champion_gate import ChampionChallengerGate
@@ -13,6 +18,74 @@ from backend.llm.router import LLMRouter
 from backend.evolution.meta_labeler import CalibratedMetaLabeler
 from backend.evolution.monte_carlo import run_monte_carlo_stress
 from backend.evolution.rl_exit_agent import RLExitAgent
+from backend.evolution.experience_hub import UnifiedExperienceHub
+from backend.evolution.optimizer import PurgedWalkForwardOptimizer
+from backend.storage.database import Database
+from backend.features.dataset import META_FEATURE_NAMES
+
+
+async def test_experience_cutoff_requires_closed_label_and_preserves_source_weights(tmp_path) -> None:
+    db = Database(tmp_path / 'experience.db')
+    await db.connect()
+    try:
+        hub = UnifiedExperienceHub(db)
+        for source, closed, marker in [('BACKTEST', 200, 1), ('PAPER', 200, 2), ('SHADOW', 200, 3),
+                                       ('LIVE', 200, 4), ('LIVE', 201, 5)]:
+            trade = TradeRecord(symbol='XAUUSD', strategy_id='s', regime=MarketRegime.RANGING, side=Side.BUY,
+                                volume=.1, entry_price=2, exit_price=3, sl_price=1, tp_price=3,
+                                open_time=100, close_time=closed, pnl_money=1, pnl_r=1)
+            await hub.record(trade, source=source, book='test', features=[marker] * len(META_FEATURE_NAMES))
+        samples, labels, sample_weights = await hub.training_samples(train_cut=200)
+        assert set(samples[:, 0]) == {1, 2, 3, 4}
+        assert labels.tolist() == [1, 1, 1, 1]
+        weights = dict(zip(samples[:, 0], sample_weights))
+        assert weights == {1: .30, 2: .85, 3: .85, 4: 1.00}
+    finally:
+        await db.close()
+
+
+def test_gate_holdout_starts_after_model_validation_across_symbols() -> None:
+    optimizer = PurgedWalkForwardOptimizer()
+    bars = SimulatedMT5Bridge(symbols=["XAUUSD", "EURUSD"]).generate_bootstrap_bars(count=360)
+    bars["EURUSD"] = [bar.model_copy(update={"timestamp": bar.timestamp + 35 * 60}) for bar in bars["EURUSD"]]
+    train, holdout = optimizer._split_bars_purged(bars)
+    validation, gate = optimizer._split_validation_and_gate(holdout)
+    assert all(len(bars) > 48 for bars in gate.values())
+    assert max(bars[-1].timestamp + 60 for bars in train.values()) < min(bars[48].timestamp for bars in validation.values())
+    assert max(bars[-1].timestamp + 60 for bars in validation.values()) < min(bars[48].timestamp for bars in gate.values())
+
+
+async def test_bridge_waits_for_confirmed_broker_close_before_recording_live_experience(tmp_path) -> None:
+    config = TradingConfig()
+    config.app.kill_switch_path = str(tmp_path / 'kill.json')
+    db = Database(tmp_path / 'bridge.db')
+    await db.connect()
+    try:
+        orchestrator = TradingOrchestrator(config, EnvSettings(_env_file=None), db, LLMRouter(resolved=[]))
+        now = utc_now_ms()
+        order = OrderCommand(action=OrderAction.OPEN, symbol='XAUUSD', side=Side.BUY, volume=.1, sl=1999, tp=2002)
+        features = [0.25] * len(META_FEATURE_NAMES)
+        assert orchestrator.order_sm.enqueue(order, entry_features=features)
+        orchestrator.order_sm.pop_commands_for_dispatch(now)
+        position = LivePosition(ticket=7, position_id=5, symbol='XAUUSD', side=Side.BUY, volume=.1,
+                                open_price=2000, current_price=1999.5, profit=-5)
+        ack = OrderAck(client_order_id=order.client_order_id, status=OrderStatus.FILLED,
+                       ticket=7, fill_price=2000, timestamp_ms=now)
+        account = AccountState(is_demo=True)
+        await orchestrator.handle_bridge_sync(BridgeSyncRequest(account=account, positions=[position], acks=[ack], broker_closes=[]))
+        pending = await orchestrator.handle_bridge_sync(BridgeSyncRequest(account=account, broker_closes=[]))
+        assert pending.pending_close_ids == [5]
+        assert await db.list_experiences() == []
+        deal = BrokerClose(position_id=5, close_time=now // 1000, exit_price=2002, pnl_money=19.25, commission=-0.75)
+        request = BridgeSyncRequest(account=account, broker_closes=[deal])
+        await orchestrator.handle_bridge_sync(request)
+        await orchestrator.handle_bridge_sync(request)
+        row, = await db.list_experiences()
+        assert (row['source'], row['book'], row['pnl_money'], row['label']) == ('LIVE', 'mt5_demo', 19.25, 1)
+        x, _, _ = await orchestrator.experiences.training_samples(train_cut=deal.close_time)
+        assert x.tolist() == [features]
+    finally:
+        await db.close()
 
 
 def test_contextual_bandit_converges_to_winning_strategy() -> None:
@@ -68,6 +141,7 @@ def test_backtester_monte_carlo_and_calibrated_ml() -> None:
 def test_deterministic_reflector_and_champion_gate_promote_and_auto_rollback() -> None:
     cfg = load_trading_config()
     cfg.evolution.shadow_min_trades = 4
+    cfg.app.auto_promote_challenger = True
     cfg.evolution.rollback_live_dd_pct = 1.50
 
     # 1. Reflector detects wide-spread losses & high MFE reversals
@@ -141,6 +215,7 @@ def test_deterministic_reflector_and_champion_gate_promote_and_auto_rollback() -
         transition = gate.record_shadow_trade(
             TradeRecord(
                 is_shadow=True,
+                version_id=cand.version_id,
                 symbol="XAUUSD",
                 strategy_id="liquidity_sweep",
                 regime=MarketRegime.RANGING,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import uuid4
 
 from backend.core.config import TradingConfig
 from backend.core.models import (
@@ -25,7 +26,7 @@ class ChampionChallengerGate:
     Stage 1: Candidate generation (WFO + LLM bounded patches)
     Stage 2: Purged OOS Backtest + 1,000x Monte Carlo P95 DD gate
     Stage 3: Live Shadow Arena forward validation on real MT5 ticks
-    Stage 4: Promotion (auto or human approval) + Live Post-Promotion Auto-Rollback Guard
+    Stage 4: Promotion after operator approval + Live Post-Promotion Auto-Rollback Guard
     """
 
     def __init__(self, initial_config: TradingConfig, initial_equity: float = 10000.0) -> None:
@@ -51,12 +52,20 @@ class ChampionChallengerGate:
         return self.snapshots[0]
 
     def _next_version_id(self) -> str:
-        base = self.active_snapshot.version_id.lstrip("v").split("-")[0]
+        current = self.active_snapshot.version_id.lstrip("v").split("-")[0]
         try:
-            major, minor = base.split(".")
-            return f"v{major}.{int(minor) + 1}-cand"
-        except Exception:
-            return f"v1.{len(self.snapshots) + 1}-cand"
+            major, minor = map(int, current.split("."))
+            prefix = f"v{major}."
+            previous = [
+                int(s.version_id[len(prefix):]) for s in self.snapshots
+                if s.version_id.startswith(prefix) and s.version_id[len(prefix):].isdigit()
+            ]
+            version = f"{prefix}{max([minor, *previous]) + 1}-cand"
+        except ValueError:
+            version = f"v1.{len(self.snapshots) + 1}-cand"
+        if any(candidate.version_id == version for candidate in self.challenger_history):
+            return f"{version}-{uuid4().hex[:8]}"
+        return version
 
     def evaluate_oos_and_monte_carlo(
         self,
@@ -105,12 +114,11 @@ class ChampionChallengerGate:
         champion_oos: BacktestMetrics,
         source: str = "HYBRID",
         reflection_id: str | None = None,
-        force_shadow_if_close: bool = False,
     ) -> ChallengerCandidate:
         ver_id = self._next_version_id()
         gate = self.evaluate_oos_and_monte_carlo(challenger_oos, champion_oos)
 
-        if not gate.passed and not force_shadow_if_close:
+        if not gate.passed:
             cand = ChallengerCandidate(
                 version_id=ver_id,
                 parent_version_id=self.active_snapshot.version_id,
@@ -144,7 +152,11 @@ class ChampionChallengerGate:
 
     def record_shadow_trade(self, trade: TradeRecord) -> str | None:
         """Record a live Shadow Arena trade for the active Challenger; returns status transition if ready."""
-        if self.active_challenger is None or self.active_challenger.status != "SHADOWING":
+        if (
+            self.active_challenger is None or self.active_challenger.status != "SHADOWING"
+            or not trade.is_shadow or trade.version_id != self.active_challenger.version_id
+            or any(previous.trade_id == trade.trade_id for previous in self._shadow_trades_for_challenger)
+        ):
             return None
         self._shadow_trades_for_challenger.append(trade)
         rs = [t.pnl_r for t in self._shadow_trades_for_challenger]
@@ -172,9 +184,6 @@ class ChampionChallengerGate:
         if c.shadow_trades >= min_req:
             if c.shadow_pf >= 1.15 and c.shadow_pnl_r > 0 and c.shadow_max_dd_pct <= self.active_config.evolution.oos_max_drawdown_pct:
                 c.status = "PENDING_APPROVAL"
-                if self.active_config.app.auto_promote_challenger:
-                    self.promote_active_challenger(note="Auto-promoted after passing Live Shadow Arena")
-                    return "AUTO_PROMOTED"
                 return "PENDING_APPROVAL"
             else:
                 c.status = "REJECTED"
@@ -189,7 +198,7 @@ class ChampionChallengerGate:
         cand = self.active_challenger
         if cand.status != "PENDING_APPROVAL":
             return None
-        promoted_ver = cand.version_id.replace("-cand", "")
+        promoted_ver = cand.version_id.split("-cand", 1)[0]
         new_cfg = TradingConfig.model_validate(cand.config_snapshot)
         new_cfg.app.version = promoted_ver
 

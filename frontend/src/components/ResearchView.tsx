@@ -98,8 +98,23 @@ interface AuditPayload {
   markdown_report?: string;
 }
 
+const phaseLabels: Record<string, string> = {
+  loading_bars: 'Loading closed bars...',
+  replaying: 'Replaying historical bars...',
+  training_and_validation: 'Training & validating...',
+  saving_results: 'Saving audit results...',
+};
+
 interface ResearchStatus {
   running: boolean;
+  phase?: string | null;
+  last_job?: {
+    status: string;
+    window_bars?: number | null;
+    dry_run?: boolean;
+    message?: string;
+    challenger_status?: string;
+  } | null;
   window_bars_default: number;
   recency_half_life_days: number;
   dl_min_oos_gain: number;
@@ -121,7 +136,6 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
   const [status, setStatus] = useState<ResearchStatus | null>(null);
   const [windowBars, setWindowBars] = useState<number>(20160);
   const [dryRun, setDryRun] = useState<boolean>(false);
-  const [forceSave, setForceSave] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
   const [uploading, setUploading] = useState<boolean>(false);
   const [showMarkdown, setShowMarkdown] = useState<boolean>(false);
@@ -148,12 +162,10 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
       const res = await api.runResearch({
         window_bars: windowBars,
         dry_run: dryRun,
-        force: forceSave,
+        background: true,
       });
-      if (res.status === 'completed') {
-        const dlSt = res.audit?.dl?.status || 'DONE';
-        const mlSt = res.audit?.ml?.status || 'DONE';
-        onToast(`Training Ground complete — DL: ${dlSt}, ML: ${mlSt}`);
+      if (res.status === 'started') {
+        onToast('Training will continue while you use the dashboard.');
       } else {
         onToast(res.message || `Training Ground: ${res.status}`);
       }
@@ -205,6 +217,14 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
   const coverage = status?.coverage ?? [];
   const totalBars = coverage.reduce((acc, r) => acc + r.bars, 0);
   const running = busy || Boolean(status?.running);
+  const phaseLabel = phaseLabels[status?.phase ?? ''] ?? 'Training & auditing...';
+  const jobResult = status?.last_job;
+  const activeJob = jobResult?.status === 'running' ? jobResult : null;
+  const displayedWindow = activeJob?.window_bars ?? windowBars;
+  const displayedDryRun = activeJob?.dry_run ?? dryRun;
+  const jobMessage = jobResult?.message ?? (jobResult?.status === 'completed'
+    ? 'Training Ground audit complete'
+    : null);
 
   return (
     <div className="space-y-3">
@@ -217,14 +237,14 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
               <h2 className="text-sm font-bold">Training Ground — Backtest Pre-Training &amp; Scientist OOS Audit</h2>
             </div>
             <p className="text-xs text-[#8A9BB5]">
-              Train Pillar 1 (1D-CNN) and Pillar 2 (Calibrated ML Meta-Labeler) on real broker M1 history with exponential
-              time-decay ({status?.recency_half_life_days ?? 5}d half-life) and strict purged OOS gating. RL learners &amp; paper books stay untouched.
+              Replay closed M1 bars and train with weighted Backtest, Paper, Shadow, and MT5 experiences.
+              Candidates that pass OOS and Monte Carlo advance to Shadow Arena for live validation before approval.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <select
-              value={windowBars}
+              value={displayedWindow}
               onChange={(e) => setWindowBars(Number(e.target.value))}
               disabled={running}
               className="mono text-xs font-semibold px-2.5 py-1.5 rounded-md cockpit-sub border border-[#1F2D45] cursor-pointer focus:outline-none"
@@ -236,32 +256,15 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
               <option value={40320}>40,320 bars (28d)</option>
             </select>
 
-            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md cockpit-sub text-xs cursor-pointer" title="Run full OOS audit without overwriting champion snapshots">
+            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md cockpit-sub text-xs cursor-pointer" title="Run the audit without staging a Challenger">
               <input
                 type="checkbox"
-                checked={dryRun}
-                onChange={(e) => {
-                  setDryRun(e.target.checked);
-                  if (e.target.checked) setForceSave(false);
-                }}
+                checked={displayedDryRun}
+                onChange={(e) => setDryRun(e.target.checked)}
                 disabled={running}
                 className="accent-[#06B6D4]"
               />
               <span className="font-semibold">Dry Run</span>
-            </label>
-
-            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md cockpit-sub text-xs cursor-pointer" title="Overwrite champion snapshots even if OOS gain is below minimum margin">
-              <input
-                type="checkbox"
-                checked={forceSave}
-                onChange={(e) => {
-                  setForceSave(e.target.checked);
-                  if (e.target.checked) setDryRun(false);
-                }}
-                disabled={running || dryRun}
-                className="accent-[#F59E0B]"
-              />
-              <span className="font-semibold">Force Save</span>
             </label>
 
             <input
@@ -288,7 +291,7 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
               className="px-3 py-1.5 rounded-md bg-[#3B82F6] hover:bg-[#2563EB] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {running ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-              <span>{running ? 'Training & Auditing...' : 'Run Training & OOS Audit'}</span>
+              <span>{running ? phaseLabel : 'Run Training & OOS Audit'}</span>
             </button>
           </div>
         </div>
@@ -328,7 +331,7 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
                   <th className="py-1.5 px-2">To (UTC)</th>
                   <th className="py-1.5 px-2 text-right">Span (Days)</th>
                   <th className="py-1.5 px-2 w-44">
-                    {Math.max(1, Math.round(windowBars / 1440))}-Day Window Fill
+                    {Math.max(1, Math.round(displayedWindow / 1440))}-Day Window Fill
                   </th>
                 </tr>
               </thead>
@@ -341,7 +344,7 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
                   </tr>
                 ) : (
                   coverage.map((row) => {
-                    const fillPct = Math.min(100, (row.bars / Math.max(windowBars, 1)) * 100);
+                    const fillPct = Math.min(100, (row.bars / Math.max(displayedWindow, 1)) * 100);
                     const barColor =
                       fillPct >= 95
                         ? 'bg-[#10B981]'
@@ -374,6 +377,10 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
           </div>
         </div>
       </div>
+
+      {!running && jobMessage && (
+        <p role="status" className="px-3 text-xs text-[#C4D2E8]">{jobMessage}</p>
+      )}
 
       {/* Audit Results */}
       {!audit ? (
@@ -442,7 +449,7 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
               </div>
             )}
             <p className="text-[11px] text-[#8A9BB5] mt-2">
-              Note: The purged OOS split also acts as the DL/ML adoption gate — validate final edge on live Shadow/Paper forward trades.
+              Model selection and the Champion Gate use separate holdouts.
             </p>
           </div>
 
