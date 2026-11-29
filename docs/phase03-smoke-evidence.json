@@ -2,7 +2,7 @@
   "comparison": {
     "baseline": {
       "portfolio": {
-        "run_id": "a5bfc1c2140fbe41b6d12d9fa7bdd58b3eceac17297085535db26ce009bf65dd",
+        "run_id": "c038368376c5f6412c04cc810b80a527552795f5060ee0937e2b359063dc9b6b",
         "mode": "VALIDATION",
         "completed": true,
         "cursor": 241,
@@ -75,7 +75,7 @@
         "median_return_pct": -3.57227999999985,
         "ruin_probability": 0.0
       },
-      "elapsed_seconds": 4.370472300000074,
+      "elapsed_seconds": 4.386170600000696,
       "block_reasons": {
         "COST_TO_RISK_GATE": 40,
         "LOSS_COOLDOWN": 98,
@@ -121,7 +121,7 @@
         "metric_basis": "closed reference trades only"
       },
       "manifest_summary": {
-        "engine": "portfolio-v1",
+        "engine": "portfolio-v2",
         "market": {
           "bars": {
             "EURUSD": "42879f0ab2382f144e6249cb1fe66495ee87225793fd6dcd5c8a44aff33ad170",
@@ -241,7 +241,7 @@
     },
     "candidate": {
       "portfolio": {
-        "run_id": "3a34e6d586225240c02dd70f8ce7ceab72152fc80eb2926c2ff89fcf54edcb30",
+        "run_id": "1827a001db20d8c0fb1f7cf704d445028e2b48821a50c183b3f5edc98341aa25",
         "mode": "VALIDATION",
         "completed": true,
         "cursor": 241,
@@ -314,7 +314,7 @@
         "median_return_pct": -3.1412000000000107,
         "ruin_probability": 0.0
       },
-      "elapsed_seconds": 5.158183500000632,
+      "elapsed_seconds": 4.989004600000044,
       "block_reasons": {
         "COST_TO_RISK_GATE": 30,
         "LOSS_COOLDOWN": 100,
@@ -359,7 +359,7 @@
         "metric_basis": "closed reference trades only"
       },
       "manifest_summary": {
-        "engine": "portfolio-v1",
+        "engine": "portfolio-v2",
         "market": {
           "bars": {
             "EURUSD": "42879f0ab2382f144e6249cb1fe66495ee87225793fd6dcd5c8a44aff33ad170",
@@ -494,13 +494,13 @@
     },
     "net_money": -586.11,
     "estimated_commission": 33.57,
-    "elapsed_seconds": 1.5798702999991292,
+    "elapsed_seconds": 1.5288457999995444,
     "caveat": "Legacy sizing, fixed lifecycle and inference defaults differ; diagnostic comparator, not matched policy ablation"
   },
   "evidence": "INSUFFICIENT_EVIDENCE",
   "promotion_authorized": false,
   "simulation_only": true,
-  "implementation_commit": "13a52a8",
+  "implementation_commit": "4c12315",
   "baseline_main": "80ffb5e5edb437dde23c2a712bfb5783893e1189",
   "validation_window_utc": [
     "2026-11-25T07:00:00Z",
