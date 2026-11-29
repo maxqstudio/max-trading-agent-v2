@@ -83,14 +83,16 @@ def test_portfolio_restart_and_frozen_policy(tmp_path):
 
 
 def test_future_candle_cannot_fund_an_earlier_other_symbol_fill(tmp_path):
+    from backend.evolution.portfolio_replay import PortfolioReplay
+
     first = portfolio()
-    second = portfolio()
-    # Change future interval outcomes, retaining their opening quote.
-    for event in second.market.events:
-        for quote in event["closes"]:
-            if quote["symbol"] == "EURUSD" and quote["ordinal"] >= 85:
-                quote["high"] += .1
-                quote["close"] += .05
+    future = deepcopy(first.market.bars)
+    for bar in future["EURUSD"][85:]:
+        bar.high += .1
+        bar.close += .05
+    second = PortfolioReplay(first.config, future, first.specs, assumptions=first.assumptions.model_dump())
+    second.suite.scan_all = first.suite.scan_all
+    assert first.run_id != second.run_id
     stores = [ReplayStore(tmp_path / f"future{i}.db") for i in range(2)]
     for engine, store in zip((first, second), stores):
         engine.run(store, max_events=85)
@@ -264,3 +266,74 @@ def test_portfolio_cli_e2e_keeps_source_immutable_and_reports_simulation(tmp_pat
     args.artifacts = str(source)
     with pytest.raises(ValueError, match="must differ"):
         run(args)
+
+
+def test_daily_drawdown_is_shared_and_blocks_boundary_reentry(tmp_path):
+    engine = portfolio(configure=lambda c: setattr(c.risk, "max_daily_drawdown_pct", .3))
+    store = ReplayStore(tmp_path / "daily.db")
+    engine.run(store, max_events=36)
+    state = store.load(engine.run_id)[2]
+    position = next(p for p in state["books"]["EURUSD"] if p["account_role"])
+    for event in engine.market.events[36]["closes"]:
+        if event["symbol"] == "EURUSD":
+            event.update(open=position["entry"]-.002, low=position["entry"]-.002,
+                         high=position["entry"]-.002, close=position["entry"]-.002)
+    engine.run(store, max_events=1)
+    locked = store.load(engine.run_id)[2]
+    assert locked["account"]["daily_locked"]
+    assert not engine._positions(locked)
+    assert not locked["pending"]
+    now = engine.market.events[36]["time_ms"]
+    assert not any(e["kind"] == "OPEN" and e["time_ms"] == now for e in store.events(engine.run_id))
+
+
+def test_safety_close_waits_for_a_fresh_quote_after_disconnect(tmp_path):
+    now = (1736150400 + 36 * 60) * 1000
+    engine = portfolio(assumptions={"kill_at_ms": now})
+    group = engine.market.events[36]
+    for phase in ("quotes", "closes", "scans"):
+        group[phase] = [e for e in group[phase] if e["symbol"] != "GBPUSD"]
+    store = ReplayStore(tmp_path / "disconnect.db")
+    engine.run(store, max_events=37)
+    state = store.load(engine.run_id)[2]
+    assert state["killed"]
+    assert any(p["symbol"] == "GBPUSD" for p in engine._positions(state))
+    assert not any(e["kind"] == "CLOSE" and e["symbol"] == "GBPUSD" and e["time_ms"] == now
+                   for e in store.events(engine.run_id))
+    engine.run(store, max_events=1)
+    assert not engine._positions(store.load(engine.run_id)[2])
+
+
+def test_dynamic_broker_symbols_and_input_order_have_identical_manifests(tmp_path):
+    from backend.evolution.portfolio_replay import PortfolioReplay
+
+    one = portfolio(symbols=("EURUSD.m", "GBPUSD.m"))
+    two = PortfolioReplay(one.config, dict(reversed(list(one.market.bars.items()))), one.specs,
+                          assumptions=one.assumptions.model_dump())
+    two.suite.scan_all = one.suite.scan_all
+    assert one.run_id == two.run_id
+    result = one.run(ReplayStore(tmp_path / "dynamic.db"))
+    assert result["trades"] > 0
+    assert set(result["market"]) == {"EURUSD.m", "GBPUSD.m"}
+
+
+def test_observation_density_does_not_enable_candle_entry_before_it_closes(tmp_path):
+    from backend.core.models import TickSnapshot
+
+    # No ticks arrive until after the first known bar closes; scanning sees only
+    # the completed prefix even if many quotes arrive within one millisecond.
+    ticks = {s: [TickSnapshot(symbol=s, bid=1.1004+i*.000001, ask=1.10042+i*.000001, spread_points=2,
+                    timestamp_ms=(1736150400+35*60)*1000 + i//2) for i in range(6)]
+             for s in ("EURUSD", "GBPUSD")}
+    engine = portfolio(ticks=ticks)
+    observed = []
+    scanner = engine.suite.scan_all
+    def known_only(symbol, bars, indicators, regime, context=None):
+        observed.append((symbol, bars[-1].timestamp))
+        return scanner(symbol, bars, indicators, regime, context)
+    engine.suite.scan_all = known_only
+    store = ReplayStore(tmp_path / "ticks.db")
+    result = engine.run(store)
+    assert observed and all(timestamp+60 <= 1736150400+35*60 for _, timestamp in observed)
+    assert result["margin"] == 0
+    assert not engine._positions(store.load(engine.run_id)[2])

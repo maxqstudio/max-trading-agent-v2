@@ -218,7 +218,10 @@ class PortfolioReplay(HistoricalRLReplay):
         keep = []
         force = force or state["killed"] or account["daily_locked"]
         if force:
-            event = dict(event, force_reason=state["kill_reason"] or "DAILY_DD_LOCKOUT")
+            # An emergency requested during a missing feed cannot execute at a
+            # retrospectively observed candle open. Use the first fresh mark.
+            event = dict(event, start_ms=event["time_ms"], open=event["close"], low=event["close"],
+                         high=event["close"], force_reason=state["kill_reason"] or "DAILY_DD_LOCKOUT")
         for p in state["books"].get(symbol, []):
             closed = self._advance(p, event, policies, account, events, force or bool(event.get("last")))
             if p["account_role"]:
