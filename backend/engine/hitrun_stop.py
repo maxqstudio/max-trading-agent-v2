@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_FLOOR
 from typing import Any, Callable
 
 from backend.core.models import Side, SymbolSpec
@@ -69,34 +68,6 @@ def floor_volume(volume: float, spec: SymbolSpec) -> float:
     return round(min(v, spec.volume_max), 8)
 
 
-def authorize_plan(plan: HitRunPlan, *, side: Side, entry: float, spec: SymbolSpec,
-                   commission_per_lot: float, authorized_risk_money: float) -> HitRunPlan | None:
-    """Reprice the final stop, then floor volume against the actual individual budget."""
-    values = (entry, plan.sl, plan.volume, spec.volume_min, spec.volume_max, spec.volume_step,
-              spec.tick_value, spec.tick_size, spec.point, commission_per_lot, authorized_risk_money)
-    if (not all(math.isfinite(v) for v in values) or min(values[:9]) <= 0
-            or spec.volume_max < spec.volume_min or spec.stops_level < 0
-            or commission_per_lot < 0 or authorized_risk_money <= 0):
-        return None
-    dec = lambda value: Decimal(str(value))
-    sl, tick = dec(plan.sl), dec(spec.tick_size)
-    distance = (dec(entry) - sl) * (1 if side == Side.BUY else -1)
-    if distance <= 0 or distance < dec(spec.stops_level) * dec(spec.point):
-        return None
-    if sl / tick != (sl / tick).to_integral_value():
-        return None
-    per_lot = distance * dec(spec.tick_value) / tick + dec(commission_per_lot)
-    step = dec(spec.volume_step)
-    cap = min(dec(plan.volume), dec(spec.volume_max), dec(authorized_risk_money) / per_lot)
-    volume = (cap / step).to_integral_value(rounding=ROUND_FLOOR) * step
-    if volume < dec(spec.volume_min):
-        return None
-    loss = volume * per_lot
-    if loss > dec(authorized_risk_money):
-        return None
-    return HitRunPlan(float(sl), float(volume), float(distance), float(loss), plan.arm)
-
-
 def plan_stop(
     *,
     side: Side,
@@ -120,11 +91,15 @@ def plan_stop(
                spec.stops_level * spec.point, spec.point)
     if normal_sl > 0:
         dist = min(dist, max(abs(entry - normal_sl), spec.point))
+    per_lot = dist * k + max(commission_per_lot, 0.0)
     budget = max(max_loss_mult, 0.0) * max(min_net_profit, 0.01)
+    volume = floor_volume(min(budget / per_lot, normal_volume), spec)
+    if volume < spec.volume_min - 1e-12:
+        return None
     sl = entry - dist if side == Side.BUY else entry + dist
-    return authorize_plan(HitRunPlan(round(sl, spec.digits), normal_volume, dist, budget, arm),
-                          side=side, entry=entry, spec=spec, commission_per_lot=commission_per_lot,
-                          authorized_risk_money=budget)
+    return HitRunPlan(
+        sl=round(sl, spec.digits), volume=volume, risk_dist=dist, max_loss=round(volume * per_lot, 2), arm=arm,
+    )
 
 
 def time_stop_due(open_sec: int, now_sec: int, bars: int, net: float) -> bool:
