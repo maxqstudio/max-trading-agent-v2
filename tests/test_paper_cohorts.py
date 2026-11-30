@@ -180,6 +180,50 @@ async def test_slow_llm_does_not_block_other_paper_cohorts(tmp_path,monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_partial_rl2_settlement_survives_restart_and_is_not_counted_twice(tmp_path,monkeypatch):
+    from backend.core.models import RLExitAction, utc_now_ms
+    from backend.engine.paper_cohorts import PAPER_BOOKS
+    orch,db=setup(tmp_path)
+    monkeypatch.setattr(orch.rl_exit,"select_action",lambda *a,**kw:RLExitAction.PARTIAL_50)
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch)
+        name="ml_dl_rl1_rl2"
+        original=orch.paper_books[name].positions["XAUUSD"].volume
+        await orch._update_paper_positions_on_tick(orch.ticks["XAUUSD"],utc_now_ms()//1000)
+        p=orch.paper_books[name].positions["XAUUSD"]
+        assert p.already_partial and p.volume < original
+        assert orch.paper_books[name].equity == pytest.approx(10000+p.partial_realized)
+        restored,_=setup(tmp_path)
+        restored.db=db
+        await restored.initialize_from_storage()
+        monkeypatch.setattr(restored.rl_exit,"select_action",lambda *a,**kw:RLExitAction.HOLD)
+        assert restored.paper_books[name].positions["XAUUSD"].already_partial
+        tick=restored.ticks["XAUUSD"].model_copy(update={"bid":2640.,"ask":2640.1})
+        await restored._update_paper_positions_on_tick(tick,utc_now_ms()//1000)
+        trade=(await db.list_trades(version_id=PAPER_BOOKS[name]))[0]
+        assert trade.volume == original
+        assert restored.paper_books[name].equity == pytest.approx(10000+trade.pnl_money)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_paper_risk_uses_own_capital_not_mt5_account(tmp_path,monkeypatch):
+    orch,db=setup(tmp_path)
+    orch.account.balance=orch.account.equity=1.
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch)
+        assert all(b.equity==10000 for b in orch.paper_books.values())
+        assert all(orch.paper_books[name].positions for name in list(orch.paper_books)[:-1])
+        volumes={orch.paper_books[name].positions["XAUUSD"].volume for name in list(orch.paper_books)[:-1]}
+        assert len(volumes)==1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_llm_reject_only_affects_last_cohort(tmp_path, monkeypatch):
     orch, db = setup(tmp_path)
     orch.supervisor = SimpleNamespace(active=True, uses_per_trade_review=lambda _: True,

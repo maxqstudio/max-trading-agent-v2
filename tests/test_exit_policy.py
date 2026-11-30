@@ -88,5 +88,3 @@ def test_summarize_stats():
     assert s["trades"] == 4 and s["win_rate"] == 50.0 and s["profit_factor"] == 1.8
     assert s["losers_after_half_r"] == 1 and s["net_pnl"] == 80
     assert 0 < s["max_dd_pct"] < 1.0
-
-
