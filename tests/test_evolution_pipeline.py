@@ -138,6 +138,18 @@ def test_backtester_monte_carlo_and_calibrated_ml() -> None:
     assert 0.0 <= prob <= 1.0
 
 
+def test_training_ml_features_do_not_embed_a_dl_vote():
+    from types import SimpleNamespace
+    from backend.core.models import DLPrediction
+    cfg=load_trading_config(local_path=None)
+    bars=SimulatedMT5Bridge(symbols=["XAUUSD","EURUSD"],seed=55).generate_bootstrap_bars(count=260)
+    dl=SimpleNamespace(trained=True,predict=lambda _:DLPrediction(prob_up=.95,prob_down=.04,prob_flat=.01))
+    _,trades,(features,_)=CausalBacktester().run(bars,cfg,dl_net=dl,collect_meta_samples=True)
+    assert trades
+    assert np.all(features[:,META_FEATURE_NAMES.index("dl_prob_align")]==DLPrediction().prob_up)
+    assert np.all(features[:,META_FEATURE_NAMES.index("dl_prob_flat")]==DLPrediction().prob_flat)
+
+
 def test_deterministic_reflector_and_champion_gate_promote_and_auto_rollback() -> None:
     cfg = load_trading_config()
     cfg.evolution.shadow_min_trades = 4

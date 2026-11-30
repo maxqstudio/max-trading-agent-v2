@@ -408,7 +408,7 @@ def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> N
                     trade_id="rpt-1",
                     ticket=101,
                     is_shadow=False,
-                    version_id="PAPER-COMPARE-V1-RAW",
+                    version_id="PAPER-EXCLUSIVE-V1-RAW",
                     symbol="XAUUSD",
                     strategy_id="ema_vwap_pullback",
                     regime=MarketRegime.TRENDING_BULL,

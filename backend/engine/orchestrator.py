@@ -42,7 +42,7 @@ from backend.evolution.llm_reflector import LLMReflectionAnalyst
 from backend.llm.router import LLMRouter
 from backend.engine.exit_policy import ProfitLock, evaluate, stage_stop
 from backend.engine.filters import HTF_BUCKETS, ICHI_BUCKETS, SESSIONS, FilterLearner, decide
-from backend.engine.paper_cohorts import COHORTS, PAPER_BOOKS, PAPER_LABELS, PAPER_STATE_KEY, scan_cohorts
+from backend.engine.paper_cohorts import COHORTS, PAPER_BOOKS, PAPER_LABELS, PAPER_STATE_KEY, paper_balance, scan_cohorts
 from backend.engine.supervisor import SupervisorSettings, TradeSupervisor, build_context, price_drifted, scale_volume
 from backend.evolution.meta_labeler import CalibratedMetaLabeler, effective_ml_cutoff
 from backend.evolution.optimizer import PurgedWalkForwardOptimizer
@@ -715,7 +715,7 @@ class TradingOrchestrator:
         # Pillar 2 (ML): Calibrated Meta-Labeler predicts P(win)
         spread_price = spread_pts * spec.point
         feat_vec = extract_meta_features(
-            best_sig, assess.indicators, spread_price, dl_pred, bar.timestamp, htf=htf, server_offset_sec=self.server_offset_sec,
+            best_sig, assess.indicators, spread_price, DLPrediction(), bar.timestamp, htf=htf, server_offset_sec=self.server_offset_sec,
             structure=structure_context(bar_list, ichi_m15, prev_day),
         )
         side_sign = 1.0 if best_sig.side == Side.BUY else -1.0
@@ -1011,6 +1011,10 @@ class TradingOrchestrator:
         *, entry_features: list[float] | None = None,
     ) -> None:
         """Fill a trade virtually at bid/ask in the given paper books (one position per symbol)."""
+        if len(books)!=1:
+            raise ValueError("Exclusive paper entry requires exactly one category")
+        if any(sym in book.positions for book in self.paper_books.values()):
+            return
         ctx = context or {}
         tick = self.ticks.get(sym)
         if tick is None or risk_dec.volume <= 0:
@@ -1041,7 +1045,7 @@ class TradingOrchestrator:
                 version_id=PAPER_BOOKS[name],
                 entry_features=list(entry_features or []),
                 volume=p_vol, initial_volume=p_vol,
-                veto=veto if name == "raw" else "",
+                veto=veto,
                 htf_m15=int(ctx.get("htf_m15", 0)),
                 htf_h1=int(ctx.get("htf_h1", 0)),
                 session=str(ctx.get("session", "")),
@@ -1249,11 +1253,11 @@ class TradingOrchestrator:
             changed = True
             book.positions.pop(tk.symbol, None)
             book.equity = round(book.equity + pnl-p.partial_realized, 2)
-            book.losses = book.losses+1 if pnl < 0 else 0
-            if book.losses >= self.config.risk.consecutive_loss_limit:
-                book.cooldown = now_sec+self.config.risk.consecutive_loss_cooldown_min*60
-            if name == "raw":
-                await self._learn_from_unvetoed(p, net_r, pnl, now_sec)
+            ledger = self.paper_books["raw"]
+            ledger.losses = ledger.losses+1 if pnl < 0 else 0
+            if ledger.losses >= self.config.risk.consecutive_loss_limit:
+                ledger.cooldown = now_sec+self.config.risk.consecutive_loss_cooldown_min*60
+            await self._learn_from_unvetoed(p, net_r, pnl, now_sec)
             await self._log_decision(
                 DecisionEvent(
                     symbol=p.symbol,
@@ -1262,7 +1266,8 @@ class TradingOrchestrator:
                     strategy_id=p.strategy_id,
                     side=p.side.value,
                     message=f"Paper {PAPER_LABELS[name]} {p.side.value} {p.volume} lot closed @ {px} ({net_r:+.2f}R, ${pnl:+.2f}). Equity ${book.equity:,.2f}",
-                    metadata={"pnl": pnl, "pnl_r": round(net_r, 3)},
+                    metadata={"pnl": pnl, "pnl_r": round(net_r, 3), "book":name,"scope":"agent",
+                              "component":"RL2" if reason=="RL_EXIT" else "RISK","reason":reason},
                 )
             )
         if changed:
@@ -1497,9 +1502,7 @@ class TradingOrchestrator:
                     "profit": self._paper_money(p, px), "open_time": p.open_time,
                 })
             books[name] = {"label": PAPER_LABELS[name], "equity": book.equity, "positions": out}
-        normal = books["full"]
-        # "equity"/"positions" keep the earlier shape (Normal book) for older dashboard code.
-        return {"equity": normal["equity"], "positions": [p for b in books.values() for p in b["positions"]], "books": books}
+        return {"equity": paper_balance(self), "positions": [p for b in books.values() for p in b["positions"]], "books": books}
 
     async def _manage_open_positions_with_rl_exit(self, now_ms: int) -> None:
         for pos in self.open_positions:
@@ -1697,7 +1700,7 @@ class TradingOrchestrator:
         else:
             sh_dl_pred = dl_pred
         feat = extract_meta_features(
-            best, snap, spread_px, sh_dl_pred, bars[-1].timestamp, htf=htf, server_offset_sec=self.server_offset_sec,
+            best, snap, spread_px, DLPrediction(), bars[-1].timestamp, htf=htf, server_offset_sec=self.server_offset_sec,
             structure=structure_context(bars, ichi_m15, prev_day),
         )
         ml_p = sh_ml.predict_win_probability(feat)

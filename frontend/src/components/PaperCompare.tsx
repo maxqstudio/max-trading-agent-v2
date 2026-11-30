@@ -85,7 +85,7 @@ export const PaperCompare: React.FC = () => {
     <div className="cockpit-card rounded-lg">
       <div className="px-3 py-2 border-b border-[#1F2D45] flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="font-bold uppercase tracking-wider flex items-center gap-1.5">
-          <Scale className="w-3.5 h-3.5 text-[#06B6D4]" /> Paper AI comparison
+          <Scale className="w-3.5 h-3.5 text-[#06B6D4]" /> Paper category results
         </span>
         <div className="flex items-center gap-2.5">
           <span className="mono text-[#8A9BB5]" title={data?.note}>
@@ -126,7 +126,7 @@ export const PaperCompare: React.FC = () => {
           </thead>
           <tbody className="divide-y divide-[#1F2D45] mono">
             {[
-              { title: 'Paper · Incremental AI', items: (data?.rows ?? []).filter((r) => r.book !== 'mt5') },
+              { title: 'Paper · Exclusive AND categories', items: (data?.rows ?? []).filter((r) => r.book !== 'mt5') },
               { title: 'Evolution · Challenger Arena', items: data?.challengers ?? [] },
               { title: 'Broker Account', items: (data?.rows ?? []).filter((r) => r.book === 'mt5') },
             ]

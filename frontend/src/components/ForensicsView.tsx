@@ -45,12 +45,12 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
               <option value="LIVE">MT5 (Demo/Live)</option>
               <option value="SIMULATOR">Simulator</option>
               <option value="LEGACY">Legacy (source unrecorded)</option>
-              <option value="RAW">Paper No Veto</option>
-              <option value="ML">Paper + ML</option>
-              <option value="ML_DL">Paper + ML + DL</option>
-              <option value="ML_DL_RL1">Paper + ML + DL + RL1</option>
-              <option value="ML_DL_RL1_RL2">Paper + ML + DL + RL1 + RL2</option>
-              <option value="FULL">Paper + ML + DL + RL1 + RL2 + LLM</option>
+              <option value="RAW">RAW ONLY</option>
+              <option value="ML">RAW + ML ONLY</option>
+              <option value="ML_DL">RAW + ML + DL ONLY</option>
+              <option value="ML_DL_RL1">RAW + ML + DL + RL1 ONLY</option>
+              <option value="ML_DL_RL1_RL2">RAW + ML + DL + RL1 + RL2 ONLY</option>
+              <option value="FULL">ALL AI</option>
               <option value="SHADOW">Challenger (AI Veto)</option>
               <option value="SHADOW_RAW">Challenger (Raw)</option>
             </select>

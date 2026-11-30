@@ -129,7 +129,7 @@ class CausalBacktester:
                 seq = build_sequence_tensor(window, seq_len=config.ai.dl_seq_len, point=spec.point)
                 dl_pred = dl_net.predict(seq) if (dl_net is not None and dl_net.trained) else DLPrediction()
                 feat_vec = extract_meta_features(
-                    best_sig, assess.indicators, spread_price, dl_pred, bars[i].timestamp,
+                    best_sig, assess.indicators, spread_price, DLPrediction(), bars[i].timestamp,
                     htf=(m15_bias[i], h1_bias[i]), server_offset_sec=self.server_offset_sec,
                     structure=structure_context(window, ichi_m15[i], prev_days[i]),
                 )

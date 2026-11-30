@@ -57,27 +57,21 @@ export default function App() {
   const symbols = state?.radar?.map((r) => r.symbol) || ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY'];
   const activeRadar = state?.radar?.find((r) => r.symbol === selectedSym) || state?.radar?.[0];
   const activeMt5Pos = state?.positions?.find((p) => p.symbol === activeRadar?.symbol);
-  const paperPositions = state?.paper?.positions || [];
-  const activePaperPos =
-    state?.paper?.books?.full?.positions?.find((p) => p.symbol === activeRadar?.symbol) ||
-    state?.paper?.books?.raw?.positions?.find((p) => p.symbol === activeRadar?.symbol) ||
-    paperPositions.find((p) => p.symbol === activeRadar?.symbol);
+  const paperPositions = state?.paper?.positions ?? [];
+  const activePaperPos = paperPositions.find((p) => p.symbol === activeRadar?.symbol);
   const activePosForChart = toChartPosition(activeMt5Pos, activePaperPos);
   const eq = state?.account?.equity ?? 10000;
   const dayPnl = state?.account?.daily_pnl ?? 0;
   const ddPct = state?.account?.daily_dd_pct ?? 0;
   const staleBridge = state ? !state.bridge_connected : !wsConnected;
-  const normalPaperPositions = state?.paper?.books?.full?.positions || paperPositions.filter((p) => !p.book || p.book === 'full');
   const hasMt5Positions = (state?.positions?.length || 0) > 0;
   const floatingTotal = hasMt5Positions
     ? (state?.positions || []).reduce((acc, p) => acc + p.profit, 0)
-    : normalPaperPositions.reduce((acc, p) => acc + p.profit, 0);
+    : paperPositions.reduce((acc, p) => acc + p.profit, 0);
   const rawEaVer = state?.hard_guard?.ea_version;
   const displayVersion = rawEaVer ? `v${rawEaVer.replace(/^v/i, '').replace(/\.0$/, '')}` : 'v2.2';
 
-  const filteredDecisions = (state?.decisions || []).filter(
-    (d) => logFilter === 'ALL' || d.category === logFilter
-  );
+  const filteredDecisions = (state?.decisions || []).filter((d) => logFilter === 'ALL' || d.category === logFilter);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#070B12] text-[#E6EDF7]">
@@ -425,8 +419,8 @@ export default function App() {
                 </div>
 
                 <div className="xl:col-span-5 cockpit-card rounded-lg flex flex-col">
-                  <div className="px-3 py-2 border-b border-[#1F2D45] flex items-center justify-between gap-2 text-xs">
-                    <span className="font-bold uppercase tracking-wider">Cognitive Execution Stream</span>
+                  <div className="px-3 py-2 border-b border-[#1F2D45] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold uppercase tracking-wider">Agent Execution Stream</span>
                     <div className="flex gap-1">
                       {(['ALL', 'EXEC', 'AI', 'BLOCK'] as const).map((f) => (
                         <button

@@ -32,7 +32,7 @@ def test_unknown_legacy_ticket_is_not_labeled_mt5():
     assert journal_mode_label(trade("legacy",ticket=884021,version_id="v1.0")) == "Legacy / unverified"
     assert journal_mode_label(trade("sim",execution_origin="SIMULATOR")) == "Simulator"
     assert journal_mode_label(trade("demo",execution_origin="MT5_DEMO")) == "MT5 Demo"
-    assert journal_mode_label(trade("paper",version_id="PAPER-COMPARE-V1-RAW")) == "Paper No Veto"
+    assert journal_mode_label(trade("paper",version_id="PAPER-EXCLUSIVE-V1-RAW")) == "RAW ONLY"
 
 
 @pytest.mark.asyncio
@@ -71,14 +71,14 @@ async def test_journal_labels_and_broker_metrics_use_actual_origin(tmp_path):
     await db.connect()
     try:
         for record in (trade("old",ticket=884021),trade("sim",execution_origin="SIMULATOR"),
-                       trade("paper",version_id="PAPER-COMPARE-V1-RAW",execution_origin="PAPER"),
+                       trade("paper",version_id="PAPER-EXCLUSIVE-V1-RAW",execution_origin="PAPER"),
                        trade("demo",execution_origin="MT5_DEMO")):
             await db.save_trade(record)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(orch)),base_url="http://test",
                                      headers={"X-Control-Token":token}) as client:
             rows=(await client.get("/api/journal")).json()["trades"]
             labels={r["trade_id"]:r["mode_label"] for r in rows}
-            assert labels=={"old":"Legacy / unverified","sim":"Simulator","paper":"Paper No Veto","demo":"MT5 Demo"}
+            assert labels=={"old":"Legacy / unverified","sim":"Simulator","paper":"RAW ONLY","demo":"MT5 Demo"}
             raw=next(r for r in rows if r["trade_id"]=="paper")
             assert raw["paper_components"]=={"ml":False,"dl":False}
             live=(await client.get("/api/journal?mode=LIVE")).json()["trades"]

@@ -106,7 +106,7 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
             "rows": rows,
             "challengers": challengers,
             "ai_cost_today_usd": ai_cost,
-            "note": "Six independent paper portfolios. Same market feed, start capital, costs and risk rules. ML-only uses neutral DL inputs; RL1 selects strategies; RL2 manages exits; only the last cohort uses LLM review.",
+            "note": "Exclusive AND categories: one setup opens once in its highest completed category. ML must pass before DL; RL1 selection must still pass both. RL2 manages exits. An LLM veto routes one paper outcome to the preceding category. All categories share one paper account and hard risk limits.",
             "settings": {"exits": orch.config.exits.model_dump()},
         }
 

@@ -128,7 +128,7 @@ class ExitConfig(BaseModel):
 
 
 class PaperConfig(BaseModel):
-    """Six incremental AI paper cohorts share market observations and independent portfolios."""
+    """Exclusive paper categories share one account; one setup has one selected category."""
 
     enabled: bool = True
     start_equity: float = 10000.0
