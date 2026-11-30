@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
 from typing import Any
 
 from backend.core.models import MarketRegime, RLExitAction
@@ -13,42 +11,6 @@ ACTIONS: list[RLExitAction] = [
     RLExitAction.PARTIAL_50,
     RLExitAction.EXIT_NOW,
 ]
-
-
-@dataclass(frozen=True)
-class ExitTransition:
-    state: str
-    action: RLExitAction
-    reward: float
-    next_state: str | None
-    terminal: bool
-    eligible: tuple[RLExitAction, ...]
-    next_eligible: tuple[RLExitAction, ...]
-    regime: MarketRegime
-    time_ms: int
-    next_time_ms: int
-    execution_cost_r: float
-
-    def __post_init__(self):
-        for key in (self.state, self.next_state):
-            if key is None:
-                continue
-            try:
-                parts = tuple(map(int, key.split(":")))
-            except (TypeError, ValueError, AttributeError) as exc:
-                raise ValueError("Invalid exit-state encoding") from exc
-            if len(parts) != 4 or any(not 0 <= part < bound for part, bound in zip(parts, (4, 3, 3, 2))):
-                raise ValueError("Invalid exit-state encoding")
-        if self.action not in self.eligible or any(a not in ACTIONS for a in self.eligible + self.next_eligible):
-            raise ValueError("Transition action is not eligible")
-        if not math.isfinite(self.reward) or not math.isfinite(self.execution_cost_r) or self.execution_cost_r < 0:
-            raise ValueError("Transition reward/cost must be finite")
-        if self.next_time_ms < self.time_ms or self.time_ms < 0:
-            raise ValueError("Transition time cannot run backwards")
-        if self.terminal != (self.next_state is None) or (self.terminal and self.next_eligible):
-            raise ValueError("Terminal transition cannot bootstrap")
-        if not self.terminal and not self.next_eligible:
-            raise ValueError("Nonterminal transition needs next-action eligibility")
 
 
 def _discretize_r(unrealized_r: float) -> int:
@@ -132,36 +94,18 @@ class RLExitAgent:
         b_b = _discretize_bars(bars_held)
         reg_g = _regime_group(regime)
         key = self._state_key(r_b, b_b, reg_g, 1 if dl_aligned else 0)
-        q_vals = self.q_table.get(key, {})
-        allowed = self.eligible_actions(unrealized_r, already_at_be, already_partial)
-        return max(allowed, key=lambda action: q_vals.get(action.value, 0.0))
+        q_vals = dict(self.q_table.get(key, {a.value: 0.0 for a in ACTIONS}))
 
-    def encode_state(self, unrealized_r: float, bars_held: int, regime: MarketRegime, dl_aligned: bool) -> str:
-        return self._state_key(_discretize_r(unrealized_r), _discretize_bars(bars_held),
-                               _regime_group(regime), int(dl_aligned))
+        # Enforce hard feasibility masks (never move BE when unrealized_r < trigger, never double partial)
+        if unrealized_r < self.be_trigger_r or already_at_be:
+            q_vals[RLExitAction.MOVE_BE.value] = -9.0
+        if unrealized_r < self.trail_trigger_r:
+            q_vals[RLExitAction.TIGHT_TRAIL.value] = -9.0
+        if unrealized_r < self.trail_trigger_r or already_partial:
+            q_vals[RLExitAction.PARTIAL_50.value] = -9.0
 
-    def eligible_actions(self, r: float, at_be: bool = False, partial: bool = False) -> tuple[RLExitAction, ...]:
-        return tuple(a for a in ACTIONS if not (
-            (a == RLExitAction.MOVE_BE and (r < self.be_trigger_r or at_be))
-            or (a == RLExitAction.TIGHT_TRAIL and r < self.trail_trigger_r)
-            or (a == RLExitAction.PARTIAL_50 and (r < self.trail_trigger_r or partial))))
-
-    def update_transition(self, transition: ExitTransition, discount: float = .95, *,
-                          discount_period_ms: int | None = None) -> None:
-        """Bellman update from an observed step; terminal outcomes never bootstrap."""
-        if not 0 <= discount < 1:
-            raise ValueError("Discount must be in [0, 1)")
-        if discount_period_ms is not None and (not math.isfinite(discount_period_ms) or discount_period_ms <= 0):
-            raise ValueError("Discount period must be finite and positive")
-        q = self.q_table.setdefault(transition.state, {a.value: 0.0 for a in ACTIONS})
-        target = transition.reward
-        if not transition.terminal:
-            following = self.q_table.get(transition.next_state, {})
-            elapsed = transition.next_time_ms - transition.time_ms
-            effective = discount if discount_period_ms is None else discount ** (elapsed / discount_period_ms)
-            target += effective * max(following.get(a.value, 0.0) for a in transition.next_eligible)
-        old = q.get(transition.action.value, 0.0)
-        q[transition.action.value] = round(old + self.alpha * (target - old), 8)
+        best_action = max(q_vals.items(), key=lambda kv: kv[1])[0]
+        return RLExitAction(best_action)
 
     def update_from_closed_trade(
         self,
