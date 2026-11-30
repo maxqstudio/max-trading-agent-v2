@@ -27,7 +27,8 @@ def setup(tmp_path):
 
 async def scan(orch, monkeypatch, probability=.8, candidates=None):
     from backend.engine.paper_cohorts import scan_cohorts
-    monkeypatch.setattr(orch.ml_labeler, "predict_win_probability", lambda _: probability)
+    if probability is not None:
+        monkeypatch.setattr(orch.ml_labeler, "predict_win_probability", lambda _: probability)
     signal = TradeSignal(symbol="XAUUSD", strategy_id="micro_breakout", side=Side.BUY,
         entry_price=2650.1, sl_price=2645., tp_price=2660., atr=2., confidence=.8, regime=MarketRegime.RANGING)
     from backend.features.indicators import compute_indicator_snapshot
@@ -219,6 +220,25 @@ async def test_paper_risk_uses_own_capital_not_mt5_account(tmp_path,monkeypatch)
         assert all(orch.paper_books[name].positions for name in list(orch.paper_books)[:-1])
         volumes={orch.paper_books[name].positions["XAUUSD"].volume for name in list(orch.paper_books)[:-1]}
         assert len(volumes)==1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_cohort_scan_uses_production_calibrated_ml_inference(tmp_path,monkeypatch):
+    import numpy as np
+    from backend.features.dataset import META_FEATURE_NAMES
+    orch,db=setup(tmp_path)
+    rng=np.random.default_rng(42)
+    x=rng.normal(size=(80,len(META_FEATURE_NAMES)))
+    y=(x[:,0]>0).astype(int)
+    assert orch.ml_labeler.fit_purged_walk_forward(x,y)["trained"] == 1.
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch,probability=None)
+        assert orch.paper_books["raw"].positions
+        assert orch.paper_books["ml"].status in ("Tracking","ML rejected setup")
+        assert orch.paper_books["ml_dl"].status in ("Tracking","ML rejected setup")
     finally:
         await db.close()
 

@@ -83,9 +83,10 @@ async def scan_cohorts(orch, symbol, *, signals, bars, assess, spec, dl, spread_
             continue
         signal = max(signals,key=lambda s:s.confidence*(.5+bandit_weights.get(s.strategy_id,.25)) if use_rl1 else s.confidence)
         prediction = dl if use_dl else DLPrediction()
-        features = extract_meta_features(signal,assess.indicators,spread_pts*spec.point,prediction,bars[-1].timestamp,
-            htf=htf,server_offset_sec=orch.server_offset_sec,structure=structure_context(bars,ichi,previous_day)).tolist()
-        probability = orch.ml_labeler.predict_win_probability(features) if use_ml else .5
+        feature_vector = extract_meta_features(signal,assess.indicators,spread_pts*spec.point,prediction,bars[-1].timestamp,
+            htf=htf,server_offset_sec=orch.server_offset_sec,structure=structure_context(bars,ichi,previous_day))
+        probability = orch.ml_labeler.predict_win_probability(feature_vector) if use_ml else .5
+        features = feature_vector.tolist()
         sign = 1 if signal.side == Side.BUY else -1
         context = dict(htf_m15=alignment(sign,htf[0]),htf_h1=alignment(sign,htf[1]),
             session=session_of(bars[-1].timestamp,orch.server_offset_sec),ichi_m15=int(sign*ichi))
