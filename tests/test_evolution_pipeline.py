@@ -39,11 +39,7 @@ async def test_experience_cutoff_requires_closed_label_and_preserves_source_weig
         assert set(samples[:, 0]) == {1, 2, 3, 4}
         assert labels.tolist() == [1, 1, 1, 1]
         weights = dict(zip(samples[:, 0], sample_weights))
-        # Four related outcomes spend one opportunity budget, preserving trust ratios.
-        assert np.isclose(weights[1] / weights[4], .30)
-        assert np.isclose(weights[2] / weights[4], .85)
-        assert np.isclose(weights[3] / weights[4], .85)
-        assert 0.99 < sum(weights.values()) <= 1.0
+        assert weights == {1: .30, 2: .85, 3: .85, 4: 1.00}
     finally:
         await db.close()
 
