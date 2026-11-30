@@ -244,6 +244,58 @@ async def test_cohort_scan_uses_production_calibrated_ml_inference(tmp_path,monk
 
 
 @pytest.mark.asyncio
+async def test_raw_reports_actual_risk_rejection_per_symbol_without_ml_veto(tmp_path,monkeypatch):
+    orch,db=setup(tmp_path)
+    orch.config.risk.max_spread_atr_ratio=.001
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch,probability=.01)
+        assert orch.paper_books["raw"].decisions["XAUUSD"]["code"] == "SPREAD_ATR_GATE"
+        assert orch.paper_books["ml"].decisions["XAUUSD"]["code"] == "ML_FILTER"
+        assert any(e.metadata.get("book")=="raw" and e.metadata.get("reason")=="SPREAD_ATR_GATE" for e in orch.recent_decisions)
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("symbol",["XAUUSD","EURUSD","GBPUSD","USDJPY"])
+@pytest.mark.asyncio
+async def test_full_bar_pipeline_raw_can_enter_each_market_despite_ml_rejection(tmp_path,monkeypatch,symbol):
+    from backend.core.models import Bar, utc_now_ms
+    from backend.features.indicators import compute_indicator_snapshot
+    orch,db=setup(tmp_path)
+    spec=orch.specs[symbol]
+    price={"XAUUSD":2650.,"EURUSD":1.1,"GBPUSD":1.3,"USDJPY":150.}[symbol]
+    atr=spec.point*100
+    bars=[Bar(symbol=symbol,timestamp=1736150400+i*60,open=price,close=price,
+              high=price+atr,low=price-atr,spread_points=2.) for i in range(80)]
+    orch.bars[symbol].extend(bars)
+    orch.ticks[symbol]=TickSnapshot(symbol=symbol,bid=price,ask=price+2*spec.point,spread_points=2.)
+    assessment=SimpleNamespace(regime=MarketRegime.RANGING,indicators=compute_indicator_snapshot(bars))
+    signal=TradeSignal(symbol=symbol,strategy_id="micro_breakout",side=Side.BUY,
+        entry_price=price+2*spec.point,sl_price=price-3*atr,tp_price=price+6*atr,
+        atr=atr,confidence=.8,regime=MarketRegime.RANGING)
+    monkeypatch.setattr("backend.engine.orchestrator.classify_regime",lambda _:assessment)
+    monkeypatch.setattr(orch.suite,"scan_all",lambda *a,**kw:[signal])
+    monkeypatch.setattr(orch.dl_net,"predict",lambda _:DLPrediction())
+    monkeypatch.setattr(orch.ml_labeler,"predict_win_probability",lambda _:.01)
+    monkeypatch.setattr(orch,"_scan_shadow_challenger",AsyncMock())
+    def cohort_bandit(*a,**kw):
+        assert symbol in orch.paper_books["raw"].positions
+        assert orch.paper_books["ml"].decisions[symbol]["code"]=="ML_FILTER"
+        return {"micro_breakout":.25}
+    monkeypatch.setattr(orch.bandit,"get_weights",cohort_bandit)
+    await db.connect()
+    try:
+        await orch._evaluate_symbol_on_bar_close(bars[-1],utc_now_ms()//1000)
+        assert symbol in orch.paper_books["raw"].positions
+        assert all(not b.positions for name,b in orch.paper_books.items() if name!="raw")
+        assert orch.paper_books["raw"].decisions[symbol]["code"]=="OPEN"
+        assert orch.paper_books["ml"].decisions[symbol]["code"]=="ML_FILTER"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_llm_reject_only_affects_last_cohort(tmp_path, monkeypatch):
     orch, db = setup(tmp_path)
     orch.supervisor = SimpleNamespace(active=True, uses_per_trade_review=lambda _: True,

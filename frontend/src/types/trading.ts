@@ -257,6 +257,9 @@ export interface LLMBrief {
 }
 
 export interface TradeRecord {
+  execution_origin?: string;
+  mode_label?: string;
+  paper_components?: { ml: boolean; dl: boolean } | null;
   trade_id: string;
   ticket: number;
   is_shadow: boolean;

@@ -15,6 +15,18 @@ class PaperResetRequest(BaseModel):
     reset_learners: bool = True
 
 
+def journal_mode_label(trade: TradeRecord) -> str:
+    for name, version in PAPER_BOOKS.items():
+        if trade.version_id == version:
+            return PAPER_LABELS[name]
+    if trade.version_id.startswith("PAPER") or trade.execution_origin == "PAPER":
+        return "Archived paper"
+    if trade.is_shadow or trade.execution_origin == "SHADOW":
+        return "Challenger (Raw)" if trade.version_id.endswith("-raw") else "Challenger"
+    return {"MT5_DEMO":"MT5 Demo", "MT5_REAL":"MT5 Real", "SIMULATOR":"Simulator",
+            "BACKTEST":"Backtest"}.get(trade.execution_origin,"Legacy / unverified")
+
+
 def summarize(trades: list[TradeRecord], start_equity: float) -> dict[str, Any]:
     """Win rate, profit factor, max drawdown and averages from closed trades (oldest first)."""
     trades = sorted(trades, key=lambda t: t.close_time)
@@ -60,9 +72,10 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
                 "equity": book.equity,
                 "open_positions": len(book.positions),
                 "status": book.status,
+                "decisions": book.decisions,
                 **summarize(trades, start),
             })
-        mt5 = await orch.db.list_trades(limit=5000, is_shadow=False, exclude_version_prefix="PAPER")
+        mt5 = await orch.db.list_trades(limit=5000, execution_origins=["MT5_DEMO","MT5_REAL"])
         rows.append({
             "book": "mt5",
             "label": "MT5 (account)",

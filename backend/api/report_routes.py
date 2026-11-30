@@ -300,7 +300,7 @@ def _build_markdown(report: dict[str, Any]) -> str:
 
 async def _fetch_book_trades(orch: TradingOrchestrator, book: str) -> list[TradeRecord]:
     if book == "LIVE":
-        return await orch.db.list_trades(limit=5000, is_shadow=False, exclude_version_prefix="PAPER")
+        return await orch.db.list_trades(limit=5000, execution_origins=["MT5_DEMO","MT5_REAL"])
     if book == "SHADOW":
         all_sh = await orch.db.list_trades(limit=5000, is_shadow=True)
         return [t for t in all_sh if not t.version_id.endswith("-raw")]

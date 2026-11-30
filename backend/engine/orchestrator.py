@@ -114,6 +114,7 @@ class PaperBook:
     scanned: dict[str, int] = field(default_factory=dict)
     reviewing: set[str] = field(default_factory=set)
     status: str = "Waiting for setups"
+    decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _pos_to_dict(p: ShadowPosition) -> dict[str, Any]:
@@ -302,7 +303,7 @@ class TradingOrchestrator:
             if name not in self.paper_books or not isinstance(data, dict):
                 continue
             book = self.paper_books[name]
-            for key in ("equity", "day", "day_start", "losses", "cooldown", "scanned", "status"):
+            for key in ("equity", "day", "day_start", "losses", "cooldown", "scanned", "status", "decisions"):
                 if key in data:
                     setattr(book, key, data[key])
             for d in data.get("positions", []):
@@ -484,6 +485,10 @@ class TradingOrchestrator:
             req.broker_closes,
         )
         # 3. Online learning on every newly closed live trade (RL-1 Bandit + RL-2 Exit + Rollback Guard)
+        for tr in closed_trades:
+            tr.execution_origin = ("SIMULATOR" if self.config.app.trading_mode == TradingMode.SIMULATOR else
+                                   "MT5_DEMO" if tr.broker_verified and req.account.is_demo else
+                                   "MT5_REAL" if tr.broker_verified else "UNKNOWN")
         if closed_trades:
             await self._learn_broker_costs(closed_trades)
         for tr in closed_trades:
@@ -683,6 +688,8 @@ class TradingOrchestrator:
         )
 
         if not signals:
+            await scan_cohorts(self, sym, signals=[], bars=bar_list, assess=assess, spec=spec,
+                dl=dl_pred, spread_pts=spread_pts, htf=htf, ichi=ichi_m15, previous_day=prev_day)
             # Compute live hunting readiness from indicator alignment so Cockpit always shows active hunt progress
             adx_score = min(45, int(assess.indicators.adx14 * 1.4))
             dl_dir = int(max(dl_pred.prob_up, dl_pred.prob_down) * 45)
@@ -991,7 +998,7 @@ class TradingOrchestrator:
         await self.db.set_kv(
             PAPER_STATE_KEY,
             {
-                name: {"equity": b.equity, "day": b.day, "day_start": b.day_start, "losses": b.losses, "cooldown": b.cooldown, "scanned": b.scanned, "status": b.status, "positions": [_pos_to_dict(p) for p in b.positions.values()]}
+                name: {"equity": b.equity, "day": b.day, "day_start": b.day_start, "losses": b.losses, "cooldown": b.cooldown, "scanned": b.scanned, "status": b.status, "decisions": b.decisions, "positions": [_pos_to_dict(p) for p in b.positions.values()]}
                 for name, b in self.paper_books.items()
             },
             utc_now_ms(),
@@ -1064,10 +1071,10 @@ class TradingOrchestrator:
 
         MT5 reports the entry deal's commission; the exit side usually costs the same, so the
         round trip is taken as twice the entry commission."""
-        trades = await self.db.list_trades(limit=2000, is_shadow=False, exclude_version_prefix="PAPER")
+        trades = await self.db.list_trades(limit=2000, execution_origins=["MT5_DEMO","MT5_REAL"])
         if new_trades:
             seen = {t.trade_id for t in trades}
-            trades += [t for t in new_trades if t.trade_id not in seen]
+            trades += [t for t in new_trades if t.trade_id not in seen and t.execution_origin in ("MT5_DEMO","MT5_REAL")]
         by_sym: dict[str, list[TradeRecord]] = {}
         for t in sorted(trades, key=lambda t: t.close_time):
             if t.volume > 0:
@@ -1213,6 +1220,7 @@ class TradingOrchestrator:
             )
             trade = TradeRecord(
                 is_shadow=False,
+                execution_origin="PAPER",
                 version_id=PAPER_BOOKS[name],
                 trade_id=f"{PAPER_BOOKS[name]}-{p.symbol}-{p.open_time}",
                 symbol=p.symbol,
@@ -1817,6 +1825,7 @@ class TradingOrchestrator:
             in_profit_stop = hit_sl and cur_r > 0
             tr = TradeRecord(
                 is_shadow=True,
+                execution_origin="SHADOW",
                 version_id=spos.version_id,
                 trade_id=f"SHADOW-{spos.version_id}-{spos.symbol}-{spos.open_time}",
                 symbol=spos.symbol,

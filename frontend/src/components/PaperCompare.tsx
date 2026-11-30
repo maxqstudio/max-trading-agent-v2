@@ -6,6 +6,7 @@ interface Row {
   book: string;
   label: string;
   status?: string;
+  decisions?: Record<string, { code: string; detail: string }>;
   equity: number;
   open_positions: number;
   trades: number;
@@ -142,6 +143,9 @@ export const PaperCompare: React.FC = () => {
                       <td className="py-1.5 px-2 font-sans font-bold whitespace-nowrap" style={{ color: COLOR[r.book] }}>
                         {r.label}
                         {r.status ? <span className="block text-[10px] text-[#8A9BB5] font-normal">{r.status}</span> : null}
+                        {Object.entries(r.decisions ?? {}).map(([symbol, decision]) => (
+                          <span key={symbol} title={decision.detail} className="block text-[10px] text-[#8A9BB5] font-normal">{symbol}: {decision.code}</span>
+                        ))}
                         {r.open_positions ? <span className="ml-1.5 text-[#8A9BB5] font-normal">({r.open_positions} open)</span> : null}
                       </td>
                       <td className="py-1.5 px-2 text-right">${r.equity.toFixed(0)}</td>

@@ -195,7 +195,7 @@ def test_broker_costs_learned_from_mt5_and_manual_override(client):
             await orch.db.save_trade(TradeRecord(
                 symbol=sym, strategy_id="s", regime=MarketRegime.RANGING, side=Side.BUY, volume=0.10,
                 entry_price=1, exit_price=1, sl_price=1, tp_price=1, open_time=i, close_time=i + 1,
-                pnl_money=1.0, pnl_r=0.1, commission=comm, slippage_points=2.0, version_id="v1",
+                pnl_money=1.0, pnl_r=0.1, commission=comm, slippage_points=2.0, version_id="v1", execution_origin="MT5_DEMO",
             ))
         await orch._learn_broker_costs()
 

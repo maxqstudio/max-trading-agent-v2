@@ -188,6 +188,8 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
         # LIVE = real MT5 fills (demo or live account), PAPER = virtual SHADOW_ONLY fills,
         # SHADOW = challenger arena.
         from backend.engine.orchestrator import PAPER_VERSION, RAW_VERSION, PAPER_BOOKS
+        from backend.api.paper_routes import journal_mode_label
+        from backend.engine.paper_cohorts import COHORTS
 
         is_shadow = True if mode in ("SHADOW", "SHADOW_RAW") else (False if mode in ("LIVE", "PAPER", *[name.upper() for name in PAPER_BOOKS]) else None)
         sym = None if (not symbol or symbol == "ALL") else symbol
@@ -201,6 +203,7 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
                 **{name.upper(): version for name, version in PAPER_BOOKS.items()},
             }.get(mode),
             exclude_version_prefix="PAPER" if mode == "LIVE" else None,
+            execution_origins=["MT5_DEMO","MT5_REAL"] if mode == "LIVE" else ["SIMULATOR"] if mode == "SIMULATOR" else ["UNKNOWN"] if mode == "LEGACY" else None,
         )
         if mode == "SHADOW":
             trades = [t for t in trades if not t.version_id.endswith("-raw")]
@@ -222,7 +225,9 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
             for h, vals in hourly_r.items()
         ]
         return {
-            "trades": [t.model_dump(mode="json") for t in trades],
+            "trades": [{**t.model_dump(mode="json"), "mode_label": journal_mode_label(t),
+                "paper_components": next(({"ml":COHORTS[name][1],"dl":COHORTS[name][2]} for name,version in PAPER_BOOKS.items()
+                    if t.version_id==version),None)} for t in trades],
             "session_heatmap": session_heatmap,
         }
 

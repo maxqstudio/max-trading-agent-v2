@@ -43,6 +43,8 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
             <select value={mode} onChange={(e) => setMode(e.target.value)} className="px-2.5 py-1 rounded cockpit-sub">
               <option value="ALL">All</option>
               <option value="LIVE">MT5 (Demo/Live)</option>
+              <option value="SIMULATOR">Simulator</option>
+              <option value="LEGACY">Legacy (source unrecorded)</option>
               <option value="RAW">Paper No Veto</option>
               <option value="ML">Paper + ML</option>
               <option value="ML_DL">Paper + ML + DL</option>
@@ -86,12 +88,12 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
                     <React.Fragment key={t.trade_id}>
                       <tr onClick={() => setExpanded(isOpen ? null : t.trade_id)} className="cursor-pointer hover:bg-[#121B2B]">
                         <td className="py-2 pr-2 mono text-[#8A9BB5]">{t.trade_id}</td>
-                        <td className="py-2 px-2"><span className="px-1.5 py-0.5 rounded font-bold text-[#F59E0B]">{t.is_shadow ? "CHALLENGER" : t.version_id.startsWith("PAPER-COMPARE-V1-") ? t.version_id.replace("PAPER-COMPARE-V1-", "Paper ").replaceAll("_", " + ") : t.version_id.startsWith("PAPER") ? "Archived paper" : "MT5"}</span></td>
+                        <td className="py-2 px-2"><span className="px-1.5 py-0.5 rounded font-bold text-[#F59E0B]">{t.mode_label ?? (t.is_shadow ? "Challenger" : t.version_id.startsWith("PAPER") ? "Paper" : "Legacy / unverified")}</span></td>
                         <td className="py-2 px-2 mono font-bold">{t.symbol}</td>
                         <td className="py-2 px-2">{human(t.strategy_id)} <span className="text-[#8A9BB5]">• {human(t.regime)}</span></td>
                         <td className={`py-2 px-2 mono font-bold ${t.side === 'BUY' ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{t.side}</td>
                         <td className="py-2 px-2 mono"><span className="text-[#EF4444]">{t.mae_r.toFixed(2)}R</span> / <span className="text-[#10B981]">+{t.mfe_r.toFixed(2)}R</span></td>
-                        <td className="py-2 px-2 mono">{Math.round(t.ml_confidence * 100)}% / {Math.round(t.dl_confidence * 100)}%</td>
+                        <td className="py-2 px-2 mono">{t.paper_components?.ml === false ? '—' : `${Math.round(t.ml_confidence * 100)}%`} / {t.paper_components?.dl === false ? '—' : `${Math.round(t.dl_confidence * 100)}%`}</td>
                         <td className={`py-2 pl-2 text-right mono font-bold ${win ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{win ? '+' : ''}${t.pnl_money.toFixed(2)} ({win ? '+' : ''}{t.pnl_r.toFixed(2)}R)</td>
                       </tr>
                       {isOpen && (
