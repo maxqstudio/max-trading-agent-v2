@@ -125,37 +125,14 @@ class ExitConfig(BaseModel):
     be_offset_r: float = 0.08
     trail_start_r: float = 1.25
     trail_dist_r: float = 0.55
-    # Learn per symbol+regime from the two paper books whether Hit & Run beats Normal,
-    # and use the winner for real MT5 positions once there is enough evidence.
-    adaptive: bool = True
-    adaptive_min_samples: int = 20
-
-
-class HitRunConfig(BaseModel):
-    """Hit & Run: close as soon as the trade is in net profit (after spread, commission, swap)."""
-
-    # Close as soon as the net profit (after spread, commission, swap) is at least this much
-    # money per trade. $1 also leaves room for slippage on the close.
-    min_net_profit: float = 1.0
-    min_cost_multiple: float = 2.0  # floor: net profit must also be >= 2.0x (commission + spread)
-    # Its own stop loss, tighter than Normal's (see backend/engine/hitrun_stop.py).
-    own_stop: bool = True
-    max_loss_mult: float = 4.0  # max loss per trade = this x min_net_profit, commission included
-    sl_atr_mult: float = 1.2  # SL distance = this x ATR(M1)...
-    sl_min_spread_mult: float = 3.0  # ...but never closer than this x spread
-    time_stop_bars: int = 4  # close if not in net profit after this many M1 bars (0 = off)
-    # Learn the best SL multiple and time stop per symbol+regime from ghost trades on paper.
-    adaptive: bool = True
-    adaptive_min_samples: int = 30
 
 
 class PaperConfig(BaseModel):
-    """Three virtual books run side by side on the same setups, in every trading mode."""
+    """Six incremental AI paper cohorts share market observations and independent portfolios."""
 
     enabled: bool = True
     start_equity: float = 10000.0
     max_hold_min: int = 240
-    hit_run: HitRunConfig = Field(default_factory=HitRunConfig)
     # Broker costs for paper trades. None = automatic: learned from your closed MT5 trades,
     # or the symbol default until there are any. A number = manual override for every symbol.
     commission_per_lot: float | None = None  # round trip, account currency per 1.0 lot

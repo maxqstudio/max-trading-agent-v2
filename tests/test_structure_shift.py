@@ -163,7 +163,7 @@ def test_bandit_adds_the_new_arm_to_saved_state():
     assert any(r["trades"]["structure_shift"] == 1 for r in b.get_matrix("XAUUSD"))
 
 
-def test_paper_normal_book_steps_its_stop_at_a_stage(tmp_path):
+def test_paper_cohorts_step_their_stop_at_a_stage(tmp_path):
     import asyncio
 
     from backend.core.models import TickSnapshot, utc_now_ms
@@ -178,11 +178,11 @@ def test_paper_normal_book_steps_its_stop_at_a_stage(tmp_path):
             await orch._open_paper_position(
                 "XAUUSD", sig, SimpleNamespace(volume=0.1, adjusted_sl=2646.0, adjusted_tp=2662.0),
                 SimpleNamespace(regime=MarketRegime.RANGING), orch.specs["XAUUSD"], 0.6, 0.6, 10.0,
-                books=("normal", "hitrun"), veto="NONE",
+                books=("raw", "ml"), veto="NONE",
             )
-            p = orch.paper_books["normal"].positions["XAUUSD"]
+            p = orch.paper_books["raw"].positions["XAUUSD"]
             assert p.tp_stages == [2655.0]  # 2700 is beyond the final TP
-            assert orch.paper_books["hitrun"].positions["XAUUSD"].tp_stages == []
+            assert orch.paper_books["ml"].positions["XAUUSD"].tp_stages == [2655.0]
             orch.config.exits.be_at_r = 99.0  # isolate the stage ladder from the profit lock
             orch.config.exits.trail_start_r = 99.0
             await orch._update_paper_positions_on_tick(

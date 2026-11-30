@@ -59,17 +59,15 @@ export default function App() {
   const activeMt5Pos = state?.positions?.find((p) => p.symbol === activeRadar?.symbol);
   const paperPositions = state?.paper?.positions || [];
   const activePaperPos =
-    state?.paper?.books?.normal?.positions?.find((p) => p.symbol === activeRadar?.symbol) ||
-    state?.paper?.books?.hitrun?.positions?.find((p) => p.symbol === activeRadar?.symbol) ||
+    state?.paper?.books?.full?.positions?.find((p) => p.symbol === activeRadar?.symbol) ||
     state?.paper?.books?.raw?.positions?.find((p) => p.symbol === activeRadar?.symbol) ||
-    state?.paper?.books?.raw_hitrun?.positions?.find((p) => p.symbol === activeRadar?.symbol) ||
     paperPositions.find((p) => p.symbol === activeRadar?.symbol);
   const activePosForChart = toChartPosition(activeMt5Pos, activePaperPos);
   const eq = state?.account?.equity ?? 10000;
   const dayPnl = state?.account?.daily_pnl ?? 0;
   const ddPct = state?.account?.daily_dd_pct ?? 0;
   const staleBridge = state ? !state.bridge_connected : !wsConnected;
-  const normalPaperPositions = state?.paper?.books?.normal?.positions || paperPositions.filter((p) => !p.book || p.book === 'normal');
+  const normalPaperPositions = state?.paper?.books?.full?.positions || paperPositions.filter((p) => !p.book || p.book === 'full');
   const hasMt5Positions = (state?.positions?.length || 0) > 0;
   const floatingTotal = hasMt5Positions
     ? (state?.positions || []).reduce((acc, p) => acc + p.profit, 0)
@@ -282,11 +280,9 @@ export default function App() {
               </div>
               <div className="flex justify-between"><span className="text-[#8A9BB5]">AI Scans</span><span className="mono font-bold">{state?.scans_count ?? 0}</span></div>
               <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Paper · AI Supervised</div>
-              <div className="flex justify-between"><span className="text-[#8A9BB5]">Normal</span><span className="mono font-bold text-[#F59E0B]">${(state?.paper?.books?.normal?.equity ?? state?.paper?.equity ?? 10000).toFixed(0)}</span></div>
-              <div className="flex justify-between"><span className="text-[#8A9BB5]">Hit &amp; Run</span><span className="mono font-bold text-[#EC4899]">${(state?.paper?.books?.hitrun?.equity ?? 10000).toFixed(0)}</span></div>
-              <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Paper · No Veto</div>
-              <div className="flex justify-between" title="Every risk-approved setup (Normal exit), ignoring filters and AI Supervisor"><span className="text-[#8A9BB5]">No Veto</span><span className="mono font-bold text-[#14B8A6]">${(state?.paper?.books?.raw?.equity ?? 10000).toFixed(0)}</span></div>
-              <div className="flex justify-between" title="Every risk-approved setup (Hit & Run exit), ignoring filters and AI Supervisor"><span className="text-[#8A9BB5]">No Veto H&amp;R</span><span className="mono font-bold text-[#38BDF8]">${(state?.paper?.books?.raw_hitrun?.equity ?? 10000).toFixed(0)}</span></div>
+              {Object.entries(state?.paper?.books ?? {}).map(([key, book]) => (
+                <div key={key} className="flex justify-between gap-2"><span className="text-[#8A9BB5] text-[10px]">{book.label}</span><span className="mono font-bold text-[#F59E0B]">${book.equity.toFixed(0)}</span></div>
+              ))}
               <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Evolution · Challenger</div>
               <div className="flex justify-between" title="Evolved challenger WITH P0 filters and AI Supervisor veto"><span className="text-[#8A9BB5]">AI Veto</span><span className="mono font-bold text-[#8B5CF6]">${(state?.shadow_equity ?? 10000).toFixed(0)}</span></div>
               <div className="flex justify-between" title="Pure evolved challenger WITHOUT filters or AI Supervisor veto"><span className="text-[#8A9BB5]">Raw</span><span className="mono font-bold text-[#A3E635]">${(state?.shadow_raw_equity ?? 10000).toFixed(0)}</span></div>
@@ -390,8 +386,8 @@ export default function App() {
                       </thead>
                       <tbody className="divide-y divide-[#1F2D45]">
                         {paperPositions.map((p) => (
-                          <tr key={`paper-${p.book ?? 'normal'}-${p.symbol}`}>
-                            <td className="py-2 px-2"><div className="mono font-bold">{p.symbol} <span className={`px-1 rounded text-[10px] ${p.book === 'hitrun' ? 'bg-[#EC4899]/15 text-[#EC4899]' : p.book === 'raw_hitrun' ? 'bg-[#38BDF8]/15 text-[#38BDF8]' : p.book === 'raw' ? 'bg-[#14B8A6]/15 text-[#14B8A6]' : 'bg-[#F59E0B]/15 text-[#F59E0B]'}`}>{p.book === 'hitrun' ? 'HIT&RUN' : p.book === 'raw_hitrun' ? 'NO VETO H&R' : p.book === 'raw' ? 'NO VETO' : 'NORMAL'}</span></div><div className="text-[#8A9BB5]">{human(p.strategy_id)}</div></td>
+                          <tr key={`paper-${p.book ?? 'full'}-${p.symbol}`}>
+                            <td className="py-2 px-2"><div className="mono font-bold">{p.symbol} <span className={`px-1 rounded text-[10px] bg-[#F59E0B]/15 text-[#F59E0B]`}>{p.label || 'PAPER'}</span></div><div className="text-[#8A9BB5]">{human(p.strategy_id)}</div></td>
                             <td className="py-2 px-2 mono"><span className={`px-1.5 py-0.5 rounded font-bold ${p.side === 'BUY' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#EF4444]/15 text-[#EF4444]'}`}>{p.side}</span> {p.volume}</td>
                             <td className="py-2 px-2 mono">{p.entry_price} → <b>{p.current_price}</b></td>
                             <td className={`py-2 px-2 mono font-bold ${p.profit >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{p.profit >= 0 ? '+' : ''}${p.profit.toFixed(2)}</td>

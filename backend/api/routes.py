@@ -187,10 +187,9 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
     ) -> dict[str, Any]:
         # LIVE = real MT5 fills (demo or live account), PAPER = virtual SHADOW_ONLY fills,
         # SHADOW = challenger arena.
-        # PAPER = Normal paper book, HITRUN = Hit & Run paper book.
-        from backend.engine.orchestrator import HITRUN_VERSION, PAPER_VERSION, RAW_HITRUN_VERSION, RAW_VERSION
+        from backend.engine.orchestrator import PAPER_VERSION, RAW_VERSION, PAPER_BOOKS
 
-        is_shadow = True if mode in ("SHADOW", "SHADOW_RAW") else (False if mode in ("LIVE", "PAPER", "HITRUN", "RAW", "RAW_HITRUN") else None)
+        is_shadow = True if mode in ("SHADOW", "SHADOW_RAW") else (False if mode in ("LIVE", "PAPER", *[name.upper() for name in PAPER_BOOKS]) else None)
         sym = None if (not symbol or symbol == "ALL") else symbol
         trades = await orchestrator.db.list_trades(
             limit=limit,
@@ -198,9 +197,8 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
             symbol=sym,
             version_id={
                 "PAPER": PAPER_VERSION,
-                "HITRUN": HITRUN_VERSION,
                 "RAW": RAW_VERSION,
-                "RAW_HITRUN": RAW_HITRUN_VERSION,
+                **{name.upper(): version for name, version in PAPER_BOOKS.items()},
             }.get(mode),
             exclude_version_prefix="PAPER" if mode == "LIVE" else None,
         )

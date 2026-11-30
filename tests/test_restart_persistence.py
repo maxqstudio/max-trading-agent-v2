@@ -38,8 +38,9 @@ def test_paper_position_survives_restart_and_closes_into_journal(tmp_path: Path)
             sig = SimpleNamespace(side=Side.BUY, strategy_id="micro_breakout", atr=1.0)
             risk = SimpleNamespace(volume=0.10, adjusted_sl=2645.0, adjusted_tp=2655.0)
             assess = SimpleNamespace(regime=MarketRegime.TRENDING_BULL)
-            await orch._open_paper_position("XAUUSD", sig, risk, assess, orch.specs["XAUUSD"], 0.6, 0.55, 20.0)
-            # The "No Veto" books (Normal + Hit & Run) open before the supervisor; here supervisor rejected the setup.
+            await orch._open_paper_position("XAUUSD", sig, risk, assess, orch.specs["XAUUSD"], 0.6, 0.55, 20.0,
+                                             books=tuple(orch.paper_books),veto="REJECT")
+            # The comparison books open before the supervisor; here supervisor rejected the setup.
             await orch._open_paper_position(
                 "XAUUSD", sig, risk, assess, orch.specs["XAUUSD"], 0.6, 0.55, 20.0, books=RAW_BOOKS, veto="REJECT"
             )
@@ -64,7 +65,7 @@ def test_paper_position_survives_restart_and_closes_into_journal(tmp_path: Path)
             assert orch.bandit.to_dict()
             trades = await db.list_trades(version_id=PAPER_VERSION)
             mt5_only = await db.list_trades(is_shadow=False, exclude_version_prefix="PAPER")
-            return orch.paper_books["normal"].equity, [trades, mt5_only]
+            return orch.paper_books["full"].equity, [trades, mt5_only]
         finally:
             await db.close()
 
@@ -79,7 +80,7 @@ def test_paper_position_survives_restart_and_closes_into_journal(tmp_path: Path)
         await db.connect()
         try:
             await orch.initialize_from_storage()
-            return orch.paper_books["normal"].equity
+            return orch.paper_books["full"].equity
         finally:
             await db.close()
 

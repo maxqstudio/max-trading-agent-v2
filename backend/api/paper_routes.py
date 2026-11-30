@@ -1,4 +1,4 @@
-"""Side-by-side comparison of the paper books (Normal vs Hit & Run) and the real MT5 account."""
+"""Incremental AI paper comparison and the real MT5 account."""
 
 from __future__ import annotations
 
@@ -59,6 +59,7 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
                 "label": PAPER_LABELS[name],
                 "equity": book.equity,
                 "open_positions": len(book.positions),
+                "status": book.status,
                 **summarize(trades, start),
             })
         mt5 = await orch.db.list_trades(limit=5000, is_shadow=False, exclude_version_prefix="PAPER")
@@ -92,15 +93,8 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
             "rows": rows,
             "challengers": challengers,
             "ai_cost_today_usd": ai_cost,
-            "note": "Full 2x2 matrix: Normal & Hit & Run trade only setups approved by filters + AI Supervisor; No Veto (Normal) & No Veto (Hit & Run) open every risk-approved setup.",
-            "learning": {
-                "adaptive": orch.config.exits.adaptive,
-                "min_samples": orch.exit_selector.min_samples,
-                "groups": orch.exit_selector.table(),
-            },
-            "veto": orch.veto_scoreboard(),
-            "hitrun_learning": orch.hitrun_learning(),
-            "settings": {"exits": orch.config.exits.model_dump(), "hit_run": orch.config.paper.hit_run.model_dump()},
+            "note": "Six independent paper portfolios. Same market feed, start capital, costs and risk rules. ML-only uses neutral DL inputs; RL1 selects strategies; RL2 manages exits; only the last cohort uses LLM review.",
+            "settings": {"exits": orch.config.exits.model_dump()},
         }
 
     @api.post("/paper/reset")

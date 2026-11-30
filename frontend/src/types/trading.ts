@@ -189,7 +189,7 @@ export interface LiveStateSnapshot {
 }
 
 export interface PaperPosition {
-  book?: 'normal' | 'hitrun' | 'raw' | 'raw_hitrun';
+  book?: 'raw' | 'ml' | 'ml_dl' | 'ml_dl_rl1' | 'ml_dl_rl1_rl2' | 'full';
   label?: string;
   symbol: string;
   side: 'BUY' | 'SELL';

@@ -1,0 +1,216 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from backend.core.config import TradingConfig, EnvSettings
+from backend.core.models import DLPrediction, MarketRegime, Side, TickSnapshot, TradeSignal
+from backend.engine.orchestrator import TradingOrchestrator
+from backend.storage.database import Database
+
+
+def setup(tmp_path):
+    cfg = TradingConfig()
+    cfg.app.database_path = str(tmp_path / "agent.db")
+    cfg.app.snapshots_dir = str(tmp_path / "snapshots")
+    cfg.app.kill_switch_path = str(tmp_path / "kill.json")
+    cfg.shields.news_blackout_enabled = False
+    cfg.shields.rollover_blackout_enabled = False
+    cfg.risk.max_cost_to_risk_ratio = .5
+    db = Database(cfg.app.database_path)
+    orch = TradingOrchestrator(cfg, EnvSettings(_env_file=None), db)
+    orch.ticks["XAUUSD"] = TickSnapshot(symbol="XAUUSD", bid=2650., ask=2650.1, spread_points=10)
+    orch.dl_net.trained = True
+    orch.ml_labeler.trained = True
+    return orch, db
+
+
+async def scan(orch, monkeypatch, probability=.8, candidates=None):
+    from backend.engine.paper_cohorts import scan_cohorts
+    monkeypatch.setattr(orch.ml_labeler, "predict_win_probability", lambda _: probability)
+    signal = TradeSignal(symbol="XAUUSD", strategy_id="micro_breakout", side=Side.BUY,
+        entry_price=2650.1, sl_price=2645., tp_price=2660., atr=2., confidence=.8, regime=MarketRegime.RANGING)
+    from backend.features.indicators import compute_indicator_snapshot
+    from backend.core.models import Bar
+    bars = [Bar(symbol="XAUUSD",timestamp=1736150400+i*60,open=2650.,high=2651.,low=2649.,close=2650.) for i in range(80)]
+    assess = SimpleNamespace(regime=MarketRegime.RANGING,indicators=compute_indicator_snapshot(bars))
+    await scan_cohorts(orch, "XAUUSD", signals=candidates or [signal], bars=bars, assess=assess,
+        spec=orch.specs["XAUUSD"], dl=DLPrediction(prob_up=.8,prob_down=.1,prob_flat=.1),
+        spread_pts=10., htf=(0,0), ichi=0, previous_day=None)
+
+
+@pytest.mark.asyncio
+async def test_six_cohorts_and_ml_gate_cannot_filter_no_veto(tmp_path, monkeypatch):
+    orch, db = setup(tmp_path)
+    await db.connect()
+    try:
+        await scan(orch, monkeypatch, probability=.01)
+        assert list(orch.paper_books) == ["raw","ml","ml_dl","ml_dl_rl1","ml_dl_rl1_rl2","full"]
+        assert "XAUUSD" in orch.paper_books["raw"].positions
+        assert all(not b.positions for name,b in orch.paper_books.items() if name != "raw")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ml_only_cannot_consume_dl_predictions(tmp_path, monkeypatch):
+    from backend.features.dataset import META_FEATURE_NAMES
+    orch, db = setup(tmp_path)
+    await db.connect()
+    try:
+        await scan(orch, monkeypatch)
+        column = META_FEATURE_NAMES.index("dl_prob_align")
+        neutral = DLPrediction().prob_up
+        assert orch.paper_books["ml"].positions["XAUUSD"].entry_features[column] == neutral
+        assert orch.paper_books["ml_dl"].positions["XAUUSD"].entry_features[column] == .8
+        assert orch.paper_books["raw"].positions["XAUUSD"].entry_features[column] == neutral
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_rl1_changes_strategy_selection_only_in_rl1_cohorts(tmp_path, monkeypatch):
+    orch, db = setup(tmp_path)
+    monkeypatch.setattr(orch.bandit,"get_weights",lambda *a,**kw:{"micro_breakout":0.,"liquidity_sweep":1.})
+    base = dict(symbol="XAUUSD",side=Side.BUY,entry_price=2650.1,sl_price=2645.,tp_price=2660.,atr=2.,regime=MarketRegime.RANGING)
+    candidates=[TradeSignal(**base,strategy_id="micro_breakout",confidence=.9),TradeSignal(**base,strategy_id="liquidity_sweep",confidence=.7)]
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch,candidates=candidates)
+        assert all(orch.paper_books[name].positions["XAUUSD"].strategy_id == "micro_breakout" for name in ("raw","ml","ml_dl"))
+        assert all(orch.paper_books[name].positions["XAUUSD"].strategy_id == "liquidity_sweep" for name in ("ml_dl_rl1","ml_dl_rl1_rl2"))
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_rl2_exit_cannot_change_lower_cohort_exits(tmp_path, monkeypatch):
+    from backend.core.models import RLExitAction, utc_now_ms
+    from backend.engine.paper_cohorts import PAPER_BOOKS
+    orch, db = setup(tmp_path)
+    monkeypatch.setattr(orch.rl_exit,"select_action",lambda *a,**kw:RLExitAction.EXIT_NOW)
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch)
+        await orch._update_paper_positions_on_tick(orch.ticks["XAUUSD"],utc_now_ms()//1000)
+        assert all(orch.paper_books[name].positions for name in ("raw","ml","ml_dl","ml_dl_rl1"))
+        assert not orch.paper_books["ml_dl_rl1_rl2"].positions
+        closed=await db.list_trades(version_id=PAPER_BOOKS["ml_dl_rl1_rl2"])
+        assert len(closed)==1 and closed[0].exit_reason == "RL_EXIT"
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("guard",["killed","paused","minimum_lot","stale_quote"])
+@pytest.mark.asyncio
+async def test_common_hard_guards_apply_to_all_cohorts(tmp_path,monkeypatch,guard):
+    orch,db=setup(tmp_path)
+    if guard in ("killed","paused"):
+        setattr(orch.risk,guard,True)
+    elif guard == "minimum_lot":
+        orch.specs["XAUUSD"].volume_min=10.
+    else:
+        orch.ticks["XAUUSD"].timestamp_ms-=60000
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch)
+        assert not any(b.positions for b in orch.paper_books.values())
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_same_bar_and_restart_do_not_reopen_closed_opportunity(tmp_path,monkeypatch):
+    from backend.core.models import utc_now_ms
+    orch,db=setup(tmp_path)
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch)
+        tick=orch.ticks["XAUUSD"].model_copy(update={"bid":2640.,"ask":2640.1})
+        await orch._update_paper_positions_on_tick(tick,utc_now_ms()//1000)
+        await scan(orch,monkeypatch)
+        assert not any(b.positions for b in orch.paper_books.values())
+        restored,_=setup(tmp_path)
+        restored.db=db
+        await restored.initialize_from_storage()
+        restored.ml_labeler.trained=restored.dl_net.trained=True
+        await scan(restored,monkeypatch)
+        assert not any(b.positions for b in restored.paper_books.values())
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("missing,allowed",[("ml",{"raw"}),("dl",{"raw","ml"}),("rl2",{"raw","ml","ml_dl","ml_dl_rl1"})])
+@pytest.mark.asyncio
+async def test_unavailable_components_are_reported_without_fake_ablation(tmp_path,monkeypatch,missing,allowed):
+    orch,db=setup(tmp_path)
+    if missing=="ml":orch.ml_labeler.trained=False
+    if missing=="dl":orch.dl_net.trained=False
+    if missing=="rl2":orch.config.ai.rl_exit_enabled=False
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch)
+        assert {name for name,b in orch.paper_books.items() if b.positions} == allowed
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_llm_does_not_block_other_paper_cohorts(tmp_path,monkeypatch):
+    import asyncio
+    orch,db=setup(tmp_path)
+    release=asyncio.Event()
+    async def review(_):
+        await release.wait()
+        return SimpleNamespace(error="",allows_entry=True,size_multiplier=.5)
+    orch.supervisor=SimpleNamespace(active=True,uses_per_trade_review=lambda _:True,review=review)
+    await db.connect()
+    try:
+        await scan(orch,monkeypatch)
+        assert len([b for b in orch.paper_books.values() if b.positions]) == 5
+        assert orch._cohort_tasks and not orch.paper_books["full"].positions
+        release.set()
+        await asyncio.gather(*orch._cohort_tasks)
+        assert orch.paper_books["full"].positions
+        assert orch.paper_books["full"].positions["XAUUSD"].volume < orch.paper_books["ml_dl_rl1_rl2"].positions["XAUUSD"].volume
+    finally:
+        release.set()
+        await orch.stop_background_tasks()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_reject_only_affects_last_cohort(tmp_path, monkeypatch):
+    orch, db = setup(tmp_path)
+    orch.supervisor = SimpleNamespace(active=True, uses_per_trade_review=lambda _: True,
+        review=AsyncMock(return_value=SimpleNamespace(error="",allows_entry=False,size_multiplier=1.,decision="REJECT")))
+    await db.connect()
+    try:
+        await scan(orch, monkeypatch)
+        import asyncio
+        if orch._cohort_tasks:
+            await asyncio.gather(*orch._cohort_tasks)
+        assert all("XAUUSD" in orch.paper_books[name].positions for name in list(orch.paper_books)[:-1])
+        assert not orch.paper_books["full"].positions
+        assert not orch.order_sm._queue
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_cohort_restart_preserves_old_history_without_reusing_old_capital(tmp_path, monkeypatch):
+    orch, db = setup(tmp_path)
+    await db.connect()
+    try:
+        legacy={"normal":{"equity":1234.,"positions":[]},"hitrun":{"equity":456.,"positions":[]}}
+        await db.set_kv("paper_books",legacy,1)
+        await orch.initialize_from_storage()
+        await scan(orch, monkeypatch)
+        restored,_ = setup(tmp_path)
+        restored.db=db
+        await restored.initialize_from_storage()
+        assert restored.paper_books["raw"].positions
+        assert restored.paper_books["raw"].equity == 10000
+        assert await db.get_kv("paper_books") == legacy
+    finally:
+        await db.close()

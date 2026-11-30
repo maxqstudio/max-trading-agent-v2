@@ -154,8 +154,6 @@ exits:
   be_offset_r: 0.08
   trail_start_r: 1.25
   trail_dist_r: 0.55
-  adaptive: true
-  adaptive_min_samples: 20
 
 filters:
   htf_mode: "auto"

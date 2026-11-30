@@ -40,14 +40,7 @@ export function toChartPosition(
     };
   }
   if (paperPos) {
-    const bookTag =
-      paperPos.book === 'hitrun'
-        ? 'PAPER H&R'
-        : paperPos.book === 'raw_hitrun'
-          ? 'NO VETO H&R'
-          : paperPos.book === 'raw'
-            ? 'NO VETO'
-            : 'PAPER';
+    const bookTag = paperPos.label || 'PAPER';
     return {
       symbol: paperPos.symbol,
       side: paperPos.side,

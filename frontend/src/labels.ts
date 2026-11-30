@@ -30,8 +30,6 @@ const LABELS: Record<string, string> = {
   PARTIAL_CLOSE: 'Partial close',
   EXIT_NOW: 'Exit now',
   PROFIT_LOCK: 'Profit lock',
-  HIT_RUN_TAKE: 'Hit & Run take',
-  HIT_RUN_TIME_STOP: 'Hit & Run time stop',
   // exit reasons
   TP: 'Take profit',
   SL: 'Stop loss',

@@ -1,4 +1,4 @@
-"""Profit lock (Normal) and Hit & Run exits, plus the two paper books running side by side."""
+"""Profit lock and the paper comparison books."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 from backend.core.config import EnvSettings, load_trading_config
 from backend.core.models import MarketRegime, Side, TickSnapshot, utc_now_ms
-from backend.engine.exit_policy import NetTake, ProfitLock, evaluate, net_take
-from backend.engine.orchestrator import HITRUN_VERSION, PAPER_VERSION, TradingOrchestrator
+from backend.engine.exit_policy import ProfitLock, evaluate
+from backend.engine.orchestrator import PAPER_BOOKS, TradingOrchestrator
 from backend.llm.router import LLMRouter
 from backend.storage.database import Database
 
@@ -34,17 +34,9 @@ def test_profit_lock_sell_side_and_spread_cost():
     assert act == "MOVE_SL" and abs(sl - (100.0 - 0.25 - 0.5)) < 1e-9
 
 
-def test_net_take_needs_profit_after_all_costs():
-    nt = NetTake(min_net_profit=1.0, commission_per_lot=7.0)
-    # 0.10 lot pays $0.70 commission: $1.50 gross is only $0.80 net, not enough yet.
-    assert net_take(nt, gross_money=1.5, volume=0.1) == (False, 0.8)
-    assert net_take(nt, gross_money=1.7, volume=0.1) == (True, 1.0)
-    # Real MT5 costs: swap and the reported commission are used instead of the estimate.
-    assert net_take(nt, gross_money=2.0, volume=0.1, swap=-0.5, commission=-0.4) == (True, 1.1)
-    assert net_take(nt, gross_money=2.0, volume=0.1, swap=-0.8, commission=0.4)[0] is False
 
 
-def test_two_books_same_setup_different_exits(tmp_path: Path):
+def test_lower_cohorts_share_fixed_profit_lock(tmp_path: Path):
     cfg = load_trading_config(local_path=None)
     cfg.app.database_path = str(tmp_path / "b.db")
     cfg.app.snapshots_dir = str(tmp_path / "s")
@@ -64,27 +56,23 @@ def test_two_books_same_setup_different_exits(tmp_path: Path):
             await orch._open_paper_position(
                 "XAUUSD", SimpleNamespace(side=Side.BUY, strategy_id="s", atr=1.0),
                 SimpleNamespace(volume=0.1, adjusted_sl=2645.1, adjusted_tp=2660.1),
-                SimpleNamespace(regime=MarketRegime.RANGING), orch.specs["XAUUSD"], 0.6, 0.6, 10.0,
+                SimpleNamespace(regime=MarketRegime.RANGING), orch.specs["XAUUSD"], 0.6, 0.6, 10.0, books=("raw", "ml"),
             )
             now = int(utc_now_ms() // 1000)
             await orch._update_paper_positions_on_tick(tk(2650.1), now)  # gross $0, net -$0.70: hold
-            assert len(orch.paper_books["hitrun"].positions) == 1
+            assert len(orch.paper_books["ml"].positions) == 1
             for bid in (2653.0, 2654.5, 2651.0):  # +0.58R, +0.88R, then back down
                 await orch._update_paper_positions_on_tick(tk(bid), now)
-            normal = await db.list_trades(version_id=PAPER_VERSION)
-            hitrun = await db.list_trades(version_id=HITRUN_VERSION)
-            return normal, hitrun, orch.paper_snapshot()
+            return orch.paper_snapshot()
         finally:
             await db.close()
 
-    normal, hitrun, snap = asyncio.run(run())
-    # Hit & Run took the first net profit; its P&L is after commission
-    assert len(hitrun) == 1 and hitrun[0].exit_reason == "TAKE" and hitrun[0].pnl_money > 0
-    assert hitrun[0].exit_price == 2653.0
-    # Normal is still open, but its stop is at breakeven or better now (no full -1R anymore)
-    assert normal == []
-    pos = snap["books"]["normal"]["positions"][0]
-    assert pos["sl"] >= 2650.1
+    snap = asyncio.run(run())
+    for name in ("raw", "ml"):
+        pos = snap["books"][name]["positions"][0]
+        assert pos["sl"] >= 2650.1
+    assert snap["books"]["raw"]["positions"][0]["entry_price"] == snap["books"]["ml"]["positions"][0]["entry_price"]
+
 
 
 def test_summarize_stats():
@@ -102,24 +90,3 @@ def test_summarize_stats():
     assert 0 < s["max_dd_pct"] < 1.0
 
 
-def test_selector_needs_evidence_before_switching():
-    from backend.engine.exit_selector import ExitStyleSelector
-
-    sel = ExitStyleSelector(min_samples=20, z=1.0)
-    for i in range(10):
-        sel.record("hitrun", "EURUSD", "RANGING", 0.4)
-        sel.record("normal", "EURUSD", "RANGING", -0.5 if i % 2 else 0.3)
-    assert sel.choose("EURUSD", "RANGING").style == "normal"  # too few trades
-    for i in range(20):
-        sel.record("hitrun", "EURUSD", "RANGING", 0.4 if i % 4 else -1.0)
-        sel.record("normal", "EURUSD", "RANGING", -0.5 if i % 2 else 0.3)
-    c = sel.choose("EURUSD", "RANGING")
-    assert c.style == "hitrun" and c.scope == "symbol|regime"
-    # Trending XAUUSD: Normal lets winners run, so it stays Normal.
-    for i in range(25):
-        sel.record("hitrun", "XAUUSD", "TRENDING_UP", 0.4 if i % 3 else -1.0)
-        sel.record("normal", "XAUUSD", "TRENDING_UP", 2.0 if i % 3 else -1.0)
-    assert sel.choose("XAUUSD", "TRENDING_UP").style == "normal"
-    # Unseen regime falls back to the symbol's own evidence.
-    assert sel.choose("EURUSD", "VOLATILE").scope == "symbol"
-    assert any(r["key"] == "All" for r in sel.table())

@@ -43,10 +43,12 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
             <select value={mode} onChange={(e) => setMode(e.target.value)} className="px-2.5 py-1 rounded cockpit-sub">
               <option value="ALL">All</option>
               <option value="LIVE">MT5 (Demo/Live)</option>
-              <option value="PAPER">Paper Normal</option>
-              <option value="HITRUN">Paper Hit &amp; Run</option>
-              <option value="RAW">Paper No Veto (Normal)</option>
-              <option value="RAW_HITRUN">Paper No Veto (Hit &amp; Run)</option>
+              <option value="RAW">Paper No Veto</option>
+              <option value="ML">Paper + ML</option>
+              <option value="ML_DL">Paper + ML + DL</option>
+              <option value="ML_DL_RL1">Paper + ML + DL + RL1</option>
+              <option value="ML_DL_RL1_RL2">Paper + ML + DL + RL1 + RL2</option>
+              <option value="FULL">Paper + ML + DL + RL1 + RL2 + LLM</option>
               <option value="SHADOW">Challenger (AI Veto)</option>
               <option value="SHADOW_RAW">Challenger (Raw)</option>
             </select>
@@ -84,7 +86,7 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
                     <React.Fragment key={t.trade_id}>
                       <tr onClick={() => setExpanded(isOpen ? null : t.trade_id)} className="cursor-pointer hover:bg-[#121B2B]">
                         <td className="py-2 pr-2 mono text-[#8A9BB5]">{t.trade_id}</td>
-                        <td className="py-2 px-2"><span className={`px-1.5 py-0.5 rounded font-bold ${t.is_shadow ? (t.version_id.endsWith('-raw') ? 'bg-[#A3E635]/20 text-[#A3E635]' : 'bg-[#8B5CF6]/20 text-[#8B5CF6]') : t.version_id === 'PAPER-HITRUN' ? 'bg-[#EC4899]/20 text-[#EC4899]' : t.version_id === 'PAPER-RAW-HITRUN' ? 'bg-[#38BDF8]/20 text-[#38BDF8]' : t.version_id === 'PAPER-RAW' ? 'bg-[#14B8A6]/20 text-[#14B8A6]' : t.version_id === 'PAPER' ? 'bg-[#F59E0B]/20 text-[#F59E0B]' : 'bg-[#3B82F6]/20 text-[#3B82F6]'}`}>{t.is_shadow ? (t.version_id.endsWith('-raw') ? 'CHALLENGER RAW' : 'CHALLENGER') : t.version_id === 'PAPER-HITRUN' ? 'HIT&RUN' : t.version_id === 'PAPER-RAW-HITRUN' ? 'NO VETO H&R' : t.version_id === 'PAPER-RAW' ? 'NO VETO' : t.version_id === 'PAPER' ? 'NORMAL' : 'MT5'}</span></td>
+                        <td className="py-2 px-2"><span className="px-1.5 py-0.5 rounded font-bold text-[#F59E0B]">{t.is_shadow ? "CHALLENGER" : t.version_id.startsWith("PAPER-COMPARE-V1-") ? t.version_id.replace("PAPER-COMPARE-V1-", "Paper ").replaceAll("_", " + ") : t.version_id.startsWith("PAPER") ? "Archived paper" : "MT5"}</span></td>
                         <td className="py-2 px-2 mono font-bold">{t.symbol}</td>
                         <td className="py-2 px-2">{human(t.strategy_id)} <span className="text-[#8A9BB5]">• {human(t.regime)}</span></td>
                         <td className={`py-2 px-2 mono font-bold ${t.side === 'BUY' ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{t.side}</td>

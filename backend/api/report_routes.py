@@ -17,21 +17,17 @@ from fastapi import APIRouter
 
 from backend.core.models import TradeRecord
 from backend.engine.orchestrator import (
-    HITRUN_VERSION,
     PAPER_BOOKS,
     PAPER_LABELS,
     PAPER_VERSION,
-    RAW_HITRUN_VERSION,
     RAW_VERSION,
     TradingOrchestrator,
 )
 from backend.evolution.monte_carlo import run_monte_carlo_stress
 
 BOOK_LABELS: dict[str, str] = {
-    "PAPER": "Paper · Normal (AI Supervised)",
-    "HITRUN": "Paper · Hit & Run (AI Supervised)",
-    "RAW": "Paper · No Veto (Normal)",
-    "RAW_HITRUN": "Paper · No Veto (Hit & Run)",
+    "PAPER": PAPER_LABELS["full"],
+    **{name.upper(): PAPER_LABELS[name] for name in PAPER_BOOKS},
     "SHADOW": "Challenger · AI Veto",
     "SHADOW_RAW": "Challenger · Raw",
     "LIVE": "MT5 Account (Demo / Live)",
@@ -318,9 +314,8 @@ async def _fetch_book_trades(orch: TradingOrchestrator, book: str) -> list[Trade
         return out
     ver_map = {
         "PAPER": PAPER_VERSION,
-        "HITRUN": HITRUN_VERSION,
         "RAW": RAW_VERSION,
-        "RAW_HITRUN": RAW_HITRUN_VERSION,
+        **{name.upper(): version for name, version in PAPER_BOOKS.items()},
     }
     ver = ver_map.get(book, PAPER_VERSION)
     return await orch.db.list_trades(limit=5000, version_id=ver)
@@ -346,10 +341,7 @@ def register_report_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
         # Compact leaderboard across all books for instant switching
         leaderboard: list[dict[str, Any]] = []
         for b_key, b_label in (
-            ("PAPER", PAPER_LABELS["normal"]),
-            ("HITRUN", PAPER_LABELS["hitrun"]),
-            ("RAW", PAPER_LABELS["raw"]),
-            ("RAW_HITRUN", PAPER_LABELS["raw_hitrun"]),
+            *((name.upper(),PAPER_LABELS[name]) for name in PAPER_BOOKS),
             ("SHADOW", "Challenger (AI Veto)"),
             ("SHADOW_RAW", "Challenger (Raw)"),
             ("LIVE", "MT5 Account"),

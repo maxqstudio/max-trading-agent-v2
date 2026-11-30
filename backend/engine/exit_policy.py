@@ -4,9 +4,6 @@ ProfitLock (existing system): once a trade has been +be_at_r in profit, the stop
 (+ costs); from +trail_start_r it trails trail_dist_r behind the best price. This fixes trades
 that were in profit and then came all the way back to a full -1R loss.
 
-NetTake (Hit & Run): close as soon as the trade is in net profit, i.e. after spread, commission
-and swap, once the net profit reaches min_net_profit (default $1). No profit target in R: a small
-net win is taken. The original stop loss stays as the loss limit.
 """
 
 from __future__ import annotations
@@ -25,32 +22,6 @@ class ProfitLock:
     be_offset_r: float = 0.05
     trail_start_r: float = 1.0
     trail_dist_r: float = 0.5
-
-
-@dataclass(frozen=True, slots=True)
-class NetTake:
-    min_net_profit: float = 1.0  # close once the net profit (after all costs) reaches this much money
-    commission_per_lot: float = 7.0  # round-trip estimate, used when the real commission is unknown
-    min_cost_multiple: float = 0.0  # when > 0, require net profit >= min_cost_multiple * (commission + spread)
-
-
-def net_take(
-    policy: NetTake,
-    *,
-    gross_money: float,
-    volume: float,
-    swap: float = 0.0,
-    commission: float | None = None,
-    spread_money: float = 0.0,
-) -> tuple[bool, float]:
-    """(take_now, net_money). ``gross_money`` must already be valued at the closing side
-    (bid for a buy, ask for a sell), so the spread is included. ``commission`` is the round-trip
-    commission in money (positive); None uses the per-lot estimate."""
-    costs = abs(commission) if commission is not None else policy.commission_per_lot * volume
-    net = round(gross_money + swap - costs, 2)
-    total_friction = costs + max(spread_money, 0.0)
-    floor = max(policy.min_net_profit, policy.min_cost_multiple * total_friction, 0.01)
-    return net >= floor, net
 
 
 def _price(side: Side, entry: float, r: float, risk: float) -> float:

@@ -40,10 +40,9 @@ from backend.evolution.champion_gate import ChampionChallengerGate
 from backend.evolution.experience_hub import UnifiedExperienceHub
 from backend.evolution.llm_reflector import LLMReflectionAnalyst
 from backend.llm.router import LLMRouter
-from backend.engine.exit_policy import NetTake, ProfitLock, evaluate, net_take, stage_stop
-from backend.engine.exit_selector import ExitStyleSelector
+from backend.engine.exit_policy import ProfitLock, evaluate, stage_stop
 from backend.engine.filters import HTF_BUCKETS, ICHI_BUCKETS, SESSIONS, FilterLearner, decide
-from backend.engine.hitrun_stop import Ghost, HitRunArm, HitRunPlan, HitRunTuner, plan_stop, time_stop_due
+from backend.engine.paper_cohorts import COHORTS, PAPER_BOOKS, PAPER_LABELS, PAPER_STATE_KEY, scan_cohorts
 from backend.engine.supervisor import SupervisorSettings, TradeSupervisor, build_context, price_drifted, scale_volume
 from backend.evolution.meta_labeler import CalibratedMetaLabeler, effective_ml_cutoff
 from backend.evolution.optimizer import PurgedWalkForwardOptimizer
@@ -81,36 +80,23 @@ class ShadowPosition:
     version_id: str = "shadow"
     volume: float = 0.10
     veto: str = ""  # No Veto book: what the supervisor said about this setup (evaluation only)
-    time_stop_bars: int = 0  # Hit & Run book: close if not in net profit after this many M1 bars
     htf_m15: int = 0  # entry context: +1 with the M15 direction, -1 against, 0 none
     htf_h1: int = 0
     session: str = ""
     ichi_m15: int = 0  # M15 Ichimoku checklist score signed with the trade (-5..+5)
-    tp_stages: list[float] = field(default_factory=list)  # staged targets before tp (Normal and No Veto books)
+    tp_stages: list[float] = field(default_factory=list)
     entry_features: list[float] = field(default_factory=list)
+    last_rl_minute: int = -1
+    partial_realized: float = 0.0
+    partial_commission: float = 0.0
+    initial_volume: float = 0.0
+    already_partial: bool = False
 
 
-PAPER_VERSION = "PAPER"  # Normal book (kept for journal compatibility)
-HITRUN_VERSION = "PAPER-HITRUN"
-RAW_VERSION = "PAPER-RAW"
-RAW_HITRUN_VERSION = "PAPER-RAW-HITRUN"
-PAPER_BOOKS: dict[str, str] = {
-    "normal": PAPER_VERSION,
-    "hitrun": HITRUN_VERSION,
-    "raw": RAW_VERSION,
-    "raw_hitrun": RAW_HITRUN_VERSION,
-}
-PAPER_LABELS: dict[str, str] = {
-    "normal": "Normal",
-    "hitrun": "Hit & Run",
-    "raw": "No Veto (Normal)",
-    "raw_hitrun": "No Veto (Hit & Run)",
-}
-# Normal and Hit & Run open only what the supervisor + filters allowed.
-# Raw books ("raw" and "raw_hitrun") open every risk-approved setup (2x2 matrix).
-VETOED_BOOKS = ("normal", "hitrun")
-RAW_BOOKS = ("raw", "raw_hitrun")
-HITRUN_BOOK_NAMES = frozenset({"hitrun", "raw_hitrun"})
+PAPER_VERSION = PAPER_BOOKS["full"]
+RAW_VERSION = PAPER_BOOKS["raw"]
+VETOED_BOOKS = ("full",)
+RAW_BOOKS = ("raw",)
 VETO_KEYS = ("APPROVE", "REDUCE", "REJECT", "NONE")
 PAPER_START_EQUITY = 10000.0
 BAR_BUFFER = 3000  # M1 bars kept per symbol: about 50 hours (H1 direction, M15 Ichimoku, yesterday's range)
@@ -121,6 +107,13 @@ SIGNAL_BARS = 600  # what the strategies, regime and models look at
 class PaperBook:
     equity: float = PAPER_START_EQUITY
     positions: dict[str, ShadowPosition] = field(default_factory=dict)
+    day: str = ""
+    day_start: float = PAPER_START_EQUITY
+    losses: int = 0
+    cooldown: int = 0
+    scanned: dict[str, int] = field(default_factory=dict)
+    reviewing: set[str] = field(default_factory=set)
+    status: str = "Waiting for setups"
 
 
 def _pos_to_dict(p: ShadowPosition) -> dict[str, Any]:
@@ -232,17 +225,14 @@ class TradingOrchestrator:
         self.shadow_equity: float = 10000.0
         self.shadow_raw_positions: dict[str, ShadowPosition] = {}
         self.shadow_raw_equity: float = 10000.0
-        # Paper trading (SHADOW_ONLY mode): the champion's approved trades, filled virtually.
-        # Paper books run side by side on the same approved setups, in every mode:
-        # "normal" = existing exits + profit lock, "hitrun" = take profit fast.
-        self.exit_selector = ExitStyleSelector(min_samples=config.exits.adaptive_min_samples)
-        self.hitrun_tuner = HitRunTuner(min_samples=config.paper.hit_run.adaptive_min_samples)
+        self.paper_generation = 0
+        self._cohort_tasks: set[asyncio.Task] = set()
         self.filter_learner = FilterLearner(min_samples=config.filters.min_samples)
         self.server_offset_sec = 0  # broker server time minus UTC (bar timestamps are server time)
         self.veto_stats: dict[str, dict[str, float]] = {}
         self.learned_costs: dict[str, dict[str, float]] = {}  # per symbol, from closed MT5 trades
         self.paper_books: dict[str, PaperBook] = {
-            k: PaperBook(equity=config.paper.start_equity) for k in PAPER_BOOKS
+            k: PaperBook(equity=config.paper.start_equity, day_start=config.paper.start_equity) for k in PAPER_BOOKS
         }
         self._tracking_sig: tuple[int, ...] = ()
         self.shadow_suite: StrategySuite | None = None
@@ -307,22 +297,19 @@ class TradingOrchestrator:
                 p = _pos_from_dict(d)
                 if p:
                     self.shadow_raw_positions[p.symbol] = p
-        books = await self.db.get_kv("paper_books")
-        if not books:
-            legacy = await self.db.get_kv("paper_book")  # single book from the previous version
-            books = {"normal": legacy} if legacy else {}
-        for name, data in (books or {}).items():
+        books = await self.db.get_kv(PAPER_STATE_KEY) or {}
+        for name, data in books.items():
             if name not in self.paper_books or not isinstance(data, dict):
                 continue
             book = self.paper_books[name]
-            book.equity = float(data.get("equity", book.equity))
+            for key in ("equity", "day", "day_start", "losses", "cooldown", "scanned", "status"):
+                if key in data:
+                    setattr(book, key, data[key])
             for d in data.get("positions", []):
                 p = _pos_from_dict(d)
                 if p:
                     book.positions[p.symbol] = p
-        await self._rebuild_exit_selector()
         self.veto_stats = await self.db.get_kv("veto_stats") or {}
-        self.hitrun_tuner.load(await self.db.get_kv("hitrun_tuner"))
         self.filter_learner.load(await self.db.get_kv("filter_stats"))
         self.server_offset_sec = int(await self.db.get_kv("server_offset_sec") or 0)
         await self._learn_broker_costs()
@@ -706,6 +693,13 @@ class TradingOrchestrator:
             )
             return
 
+        await scan_cohorts(self, sym, signals=signals, bars=bar_list, assess=assess, spec=spec,
+            dl=dl_pred, spread_pts=spread_pts, htf=htf, ichi=ichi_m15, previous_day=prev_day)
+        if self.config.app.trading_mode == TradingMode.SHADOW_ONLY:
+            tracking = sum(sym in b.positions for b in self.paper_books.values())
+            self.active_thought = f"{sym}: paper comparison evaluated; {tracking} portfolios tracking positions"
+            return
+
         # Pillar 3a (RL-1): Contextual Thompson Bandit selects highest-weighted signal
         weights = self.bandit.get_weights(sym, assess.regime, explore=True)
         best_sig = max(signals, key=lambda s: s.confidence * (0.5 + weights.get(s.strategy_id, 0.25)))
@@ -780,23 +774,8 @@ class TradingOrchestrator:
             self.config.app.trading_mode != TradingMode.SHADOW_ONLY or self.config.supervisor.review_in_shadow
         )
         per_trade_llm = reviewed and self.supervisor.uses_per_trade_review(best_sig.strategy_id)
-        if self.config.paper.enabled and not (per_trade_llm and sym in self._supervising):
-            # Every risk-approved setup, before (and regardless of) the supervisor & entry filters (both Normal & Hit & Run).
-            await self._open_paper_position(
-                sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts,
-                books=RAW_BOOKS, veto="PENDING" if reviewed else "NONE", context=entry_ctx, entry_features=entry_features,
-            )
-        # Direction, regime and session filters: after the No Veto books, so they keep seeing every setup.
         block = self._entry_filter(entry_ctx, strategy_id=best_sig.strategy_id, regime=assess.regime.value)
         if block.code:
-            raw = self.paper_books["raw"].positions.get(sym)
-            if raw is not None and raw.veto == "PENDING":
-                if reviewed and not per_trade_llm:
-                    bv = self.supervisor.evaluate_from_brief(sym, best_sig.side, best_sig.strategy_id)
-                    raw.veto = bv.decision if not bv.error else "NONE"
-                else:
-                    raw.veto = "NONE"
-                await self._save_paper()
             self.active_thought = f"{sym} {best_sig.strategy_id} {best_sig.side.value} filtered: {block.detail}"
             await self._log_decision(
                 DecisionEvent(
@@ -814,10 +793,6 @@ class TradingOrchestrator:
             verdict = self.supervisor.evaluate_from_brief(sym, best_sig.side, best_sig.strategy_id)
             if self.supervisor.last:
                 self.supervisor.last["symbol"] = sym
-            raw = self.paper_books["raw"].positions.get(sym)
-            if raw is not None and raw.veto == "PENDING":
-                raw.veto = verdict.decision if not verdict.error else "NONE"
-                await self._save_paper()
             note = f" | AI Supervisor {verdict.decision} (brief, 0ms): {verdict.reason}"
             if not verdict.allows_entry:
                 await self._log_decision(
@@ -887,10 +862,6 @@ class TradingOrchestrator:
             verdict = await self.supervisor.review(ctx)
             if self.supervisor.last:
                 self.supervisor.last["symbol"] = sym
-            raw = self.paper_books["raw"].positions.get(sym)
-            if raw is not None and raw.veto == "PENDING":
-                raw.veto = verdict.decision if not verdict.error else "NONE"
-                await self._save_paper()
             note = f" | Supervisor {verdict.decision} ({verdict.provider or 'policy'}, {verdict.latency_ms:.0f}ms): {verdict.reason}"
             if not verdict.allows_entry:
                 await self._log_decision(
@@ -943,8 +914,6 @@ class TradingOrchestrator:
         *, entry_features: list[float] | None = None,
     ) -> None:
         tick = self.ticks.get(sym)
-        if self.config.paper.enabled:
-            await self._open_paper_position(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts, books=VETOED_BOOKS, entry_features=entry_features)
         # In SHADOW_ONLY mode, log & skip real MT5 dispatch
         if self.config.app.trading_mode == TradingMode.SHADOW_ONLY:
             await self._log_decision(
@@ -960,20 +929,7 @@ class TradingOrchestrator:
             )
             return
 
-        # Exit style is fixed at entry: a Hit & Run position gets its own SL and lot from the start.
-        volume, sl, ts_bars = risk_dec.volume, risk_dec.adjusted_sl, 0
-        style = self._mt5_exit_style(sym, assess.regime)
-        if style == "hitrun" and self.config.paper.hit_run.own_stop:
-            px = tick.ask if (tick and best_sig.side == Side.BUY) else (tick.bid if tick else best_sig.entry_price)
-            spread_px = max(tick.ask - tick.bid, 0.0) if tick else spread_pts * spec.point
-            plan = self._hitrun_plan(sym, best_sig.side, px, best_sig.atr, spread_px, spec, sl, volume,
-                                     self._hitrun_arm(sym, assess.regime))
-            if plan is None:
-                style = "normal"
-                note += " | Hit & Run cap not reachable with the minimum lot: Normal exit"
-            else:
-                volume, sl, ts_bars = plan.volume, plan.sl, plan.arm.time_stop_bars
-                note += f" | Hit & Run: SL {plan.sl}, max loss ${plan.max_loss:.2f}, {plan.arm.label()}"
+        volume, sl = risk_dec.volume, risk_dec.adjusted_sl
 
         # Dispatch idempotent OrderCommand to MT5 EA
         now_ms = utc_now_ms()
@@ -999,10 +955,8 @@ class TradingOrchestrator:
             dl_confidence=dl_align,
             bandit_weight=b_weight,
             spread_at_entry=spread_pts,
-            exit_style=style,
             entry_features=entry_features,
-            time_stop_bars=ts_bars,
-            tp_stages=self._stages_inside(best_sig, best_sig.entry_price, risk_dec.adjusted_tp) if style != "hitrun" else [],
+            tp_stages=self._stages_inside(best_sig, best_sig.entry_price, risk_dec.adjusted_tp),
         )
         if queued:
             self.active_thought = (
@@ -1035,9 +989,9 @@ class TradingOrchestrator:
 
     async def _save_paper(self) -> None:
         await self.db.set_kv(
-            "paper_books",
+            PAPER_STATE_KEY,
             {
-                name: {"equity": b.equity, "positions": [_pos_to_dict(p) for p in b.positions.values()]}
+                name: {"equity": b.equity, "day": b.day, "day_start": b.day_start, "losses": b.losses, "cooldown": b.cooldown, "scanned": b.scanned, "status": b.status, "positions": [_pos_to_dict(p) for p in b.positions.values()]}
                 for name, b in self.paper_books.items()
             },
             utc_now_ms(),
@@ -1055,22 +1009,15 @@ class TradingOrchestrator:
         if tick is None or risk_dec.volume <= 0:
             return
         slip = self.paper_costs(sym)["slippage_points"] * spec.point
-        entry = (tick.ask + slip) if sig.side == Side.BUY else (tick.bid - slip)
+        entry = round((tick.ask + slip) if sig.side == Side.BUY else (tick.bid - slip),spec.digits)
         sl, tp = risk_dec.adjusted_sl, risk_dec.adjusted_tp
         spread_px = max(tick.ask - tick.bid, 0.0)
-        h = self.config.paper.hit_run
         opened = False
         for name in books:
             book = self.paper_books[name]
             if sym in book.positions:
                 continue
-            p_sl, p_vol, p_risk, p_ts = sl, risk_dec.volume, max(abs(entry - sl), spec.point), 0
-            if name in HITRUN_BOOK_NAMES and h.own_stop:
-                plan = self._hitrun_plan(sym, sig.side, entry, sig.atr, spread_px, spec, sl, risk_dec.volume,
-                                         self._hitrun_arm(sym, assess.regime))
-                if plan is None:
-                    continue  # even the minimum lot would lose more than the Hit & Run cap
-                p_sl, p_vol, p_risk, p_ts = plan.sl, plan.volume, plan.risk_dist, plan.arm.time_stop_bars
+            p_sl, p_vol, p_risk = sl, risk_dec.volume, max(abs(entry-sl),spec.point)
             book.positions[sym] = ShadowPosition(
                 symbol=sym,
                 strategy_id=sig.strategy_id,
@@ -1086,23 +1033,15 @@ class TradingOrchestrator:
                 spread_pts=spread_pts,
                 version_id=PAPER_BOOKS[name],
                 entry_features=list(entry_features or []),
-                volume=p_vol,
+                volume=p_vol, initial_volume=p_vol,
                 veto=veto if name == "raw" else "",
-                time_stop_bars=p_ts,
                 htf_m15=int(ctx.get("htf_m15", 0)),
                 htf_h1=int(ctx.get("htf_h1", 0)),
                 session=str(ctx.get("session", "")),
                 ichi_m15=int(ctx.get("ichi_m15", 0)),
-                tp_stages=self._stages_inside(sig, entry, tp) if name not in HITRUN_BOOK_NAMES else [],
+                tp_stages=self._stages_inside(sig, entry, tp),
             )
             opened = True
-        if "raw" in books and h.own_stop and h.adaptive:
-            # Ghost trades for every Hit & Run stop setting, on every risk-approved setup.
-            plans = [
-                pl for arm in self.hitrun_tuner.arms(self._hitrun_default_arm())
-                if (pl := self._hitrun_plan(sym, sig.side, entry, sig.atr, spread_px, spec, sl, risk_dec.volume, arm))
-            ]
-            self.hitrun_tuner.spawn(sym, assess.regime.value, sig.side, entry, int(utc_now_ms() // 1000), plans)
         if opened:
             await self._save_paper()
 
@@ -1119,19 +1058,6 @@ class TradingOrchestrator:
         if spec is None or spec.tick_size <= 0:
             return 0.0
         return round(move / spec.tick_size * spec.tick_value * p.volume, 2)
-
-    async def _rebuild_exit_selector(self) -> None:
-        """Re-learn the exit-style comparison from every closed paper trade in the journal."""
-        self.exit_selector = ExitStyleSelector(min_samples=self.config.exits.adaptive_min_samples)
-        for name, version in PAPER_BOOKS.items():
-            trades = await self.db.list_trades(limit=20000, version_id=version)
-            for t in sorted(trades, key=lambda t: t.close_time):
-                self.exit_selector.record(name, t.symbol, t.regime.value, t.pnl_r)
-
-    def _mt5_exit_style(self, symbol: str, regime: MarketRegime) -> str:
-        if not self.config.exits.adaptive:
-            return "normal"
-        return self.exit_selector.choose(symbol, regime.value).style
 
     async def _learn_broker_costs(self, new_trades: list[TradeRecord] | None = None) -> None:
         """Commission per lot and slippage per symbol, from the last closed MT5 trades.
@@ -1189,58 +1115,6 @@ class TradingOrchestrator:
         slip = self.paper_costs(p.symbol)["slippage_points"] * (spec.point if spec else 0.0)
         return px - slip if p.side == Side.BUY else px + slip
 
-    def _hitrun_default_arm(self) -> HitRunArm:
-        h = self.config.paper.hit_run
-        return HitRunArm(h.sl_atr_mult, h.time_stop_bars)
-
-    def _hitrun_arm(self, symbol: str, regime: MarketRegime) -> HitRunArm:
-        h = self.config.paper.hit_run
-        default = self._hitrun_default_arm()
-        if not h.adaptive:
-            return default
-        self.hitrun_tuner.min_samples = h.adaptive_min_samples
-        return self.hitrun_tuner.choose(symbol, regime.value, default).arm
-
-    def _hitrun_plan(
-        self, sym: str, side: Side, entry: float, atr: float, spread_px: float, spec: SymbolSpec,
-        normal_sl: float, normal_volume: float, arm: HitRunArm,
-    ) -> HitRunPlan | None:
-        h = self.config.paper.hit_run
-        return plan_stop(
-            side=side, entry=entry, atr=atr, spread_px=spread_px, spec=spec, normal_sl=normal_sl,
-            normal_volume=normal_volume, commission_per_lot=self.paper_costs(sym)["commission_per_lot"],
-            min_net_profit=h.min_net_profit, max_loss_mult=h.max_loss_mult,
-            sl_min_spread_mult=h.sl_min_spread_mult, arm=arm,
-        )
-
-    def _ghost_net(self, g: Ghost, px: float) -> float:
-        spec = self.specs.get(g.symbol)
-        if spec is None or spec.tick_size <= 0:
-            return 0.0
-        costs = self.paper_costs(g.symbol)
-        slip = costs["slippage_points"] * spec.point
-        exit_px = px - slip if g.side == Side.BUY else px + slip
-        move = (exit_px - g.entry) if g.side == Side.BUY else (g.entry - exit_px)
-        return round(move / spec.tick_size * spec.tick_value * g.volume - costs["commission_per_lot"] * g.volume, 2)
-
-    def hitrun_learning(self) -> dict[str, Any]:
-        h = self.config.paper.hit_run
-        default = self._hitrun_default_arm()
-        return {
-            "adaptive": h.adaptive,
-            "min_samples": h.adaptive_min_samples,
-            "default": default.label(),
-            "groups": self.hitrun_tuner.table(default),
-        }
-
-    def _net_take(self, symbol: str) -> NetTake:
-        h = self.config.paper.hit_run
-        return NetTake(
-            min_net_profit=h.min_net_profit,
-            commission_per_lot=self.paper_costs(symbol)["commission_per_lot"],
-            min_cost_multiple=h.min_cost_multiple,
-        )
-
     def _commission_price(
         self,
         symbol: str,
@@ -1264,27 +1138,6 @@ class TradingOrchestrator:
 
     async def _update_paper_positions_on_tick(self, tk: TickSnapshot, now_sec: int) -> None:
         changed = False
-        if self.hitrun_tuner.ghosts.get(tk.symbol):
-            spec_g = self.specs.get(tk.symbol)
-            sp_px_g = (tk.ask - tk.bid) if tk.ask > tk.bid else (tk.spread_points * (spec_g.point if spec_g else 0.0))
-            comm_per_lot_g = self.paper_costs(tk.symbol)["commission_per_lot"]
-
-            def _ghost_friction(g: Ghost) -> float:
-                sp_m = (sp_px_g / spec_g.tick_size * spec_g.tick_value * g.volume) if (spec_g and spec_g.tick_size > 0) else 0.0
-                return comm_per_lot_g * g.volume + sp_m
-
-            if self.hitrun_tuner.on_tick(
-                tk.symbol,
-                tk.bid,
-                tk.ask,
-                now_sec,
-                self.config.paper.hit_run.min_net_profit,
-                self._ghost_net,
-                min_cost_multiple=self.config.paper.hit_run.min_cost_multiple,
-                friction_at=_ghost_friction,
-            ):
-                await self.db.set_kv("hitrun_tuner", self.hitrun_tuner.to_dict(), utc_now_ms())
-
         for name, book in self.paper_books.items():
             p = book.positions.get(tk.symbol)
             if p is None:
@@ -1298,28 +1151,46 @@ class TradingOrchestrator:
             comm_px = self._commission_price(p.symbol, spec)
             spread_money = (spread_px / spec.tick_size * spec.tick_value * p.volume) if (spec and spec.tick_size > 0) else 0.0
             close_reason = ""
-            if name in HITRUN_BOOK_NAMES:
-                # Hit & Run (both filtered and No Veto): take net profit above min_net_profit and cost-multiple floor.
-                take, net = net_take(
-                    self._net_take(p.symbol),
-                    gross_money=self._paper_money(p, self._paper_exit_px(p, px)),
-                    volume=p.volume,
-                    spread_money=spread_money,
-                )
-                action, new_sl = ("CLOSE" if take else "HOLD"), p.sl
-                if not take and time_stop_due(p.open_time, now_sec, p.time_stop_bars, net):
-                    action, close_reason = "CLOSE", "TIME_STOP"
-            else:
-                action, new_sl = evaluate(
-                    self._exit_policy(), side=p.side, entry=p.entry_price, risk=p.risk_dist,
-                    price=px, peak_r=p.mfe_r, sl=p.sl, spread_px=spread_px, commission_px=comm_px,
-                )
-            if name not in HITRUN_BOOK_NAMES and p.tp_stages:
+            action, new_sl = evaluate(
+                self._exit_policy(), side=p.side, entry=p.entry_price, risk=p.risk_dist,
+                price=px, peak_r=p.mfe_r, sl=p.sl, spread_px=spread_px, commission_px=comm_px,
+            )
+            if p.tp_stages:
                 peak_px = p.entry_price + p.mfe_r * p.risk_dist if p.side == Side.BUY else p.entry_price - p.mfe_r * p.risk_dist
                 staged = stage_stop(side=p.side, entry=p.entry_price, stages=p.tp_stages, peak_price=peak_px,
                                     sl=new_sl if action == "MOVE_SL" else p.sl, cost_px=spread_px + comm_px)
                 if staged is not None and action != "CLOSE":
                     action, new_sl = "MOVE_SL", staged
+            if COHORTS[name][4] and self.config.ai.rl_exit_enabled and p.last_rl_minute != now_sec // 60:
+                p.last_rl_minute = now_sec // 60
+                changed = True
+                at_be = p.sl >= p.entry_price if p.side == Side.BUY else p.sl <= p.entry_price
+                chosen = self.rl_exit.select_action(cur_r,max(0,(now_sec-p.open_time)//60),p.regime,
+                    p.dl_conf >= .5,at_be,p.already_partial)
+                direction = 1 if p.side == Side.BUY else -1
+                if chosen == RLExitAction.EXIT_NOW:
+                    action,close_reason = "CLOSE","RL_EXIT"
+                elif chosen == RLExitAction.PARTIAL_50 and not p.already_partial and spec:
+                    import math
+                    part = round(math.floor((p.volume/2)/spec.volume_step)*spec.volume_step,8)
+                    if part >= spec.volume_min and p.volume-part >= spec.volume_min:
+                        saved_volume = p.volume
+                        p.volume = part
+                        gross = self._paper_money(p,self._paper_exit_px(p,px))
+                        fee = self.paper_costs(p.symbol)["commission_per_lot"]*part
+                        net = round(gross-fee,2)
+                        p.partial_realized += net
+                        p.partial_commission += fee
+                        p.volume = round(saved_volume-part,8)
+                        p.already_partial = True
+                        book.equity = round(book.equity+net,2)
+                elif chosen in (RLExitAction.MOVE_BE,RLExitAction.TIGHT_TRAIL):
+                    desired = (p.entry_price+direction*(comm_px+spread_px) if chosen == RLExitAction.MOVE_BE
+                               else px-direction*.55*p.risk_dist)
+                    if (desired-p.sl)*direction > 0 and (px-desired)*direction > (spec.stops_level*spec.point if spec else 0):
+                        action,new_sl = "MOVE_SL",desired
+            if self.risk.killed:
+                action,close_reason = "CLOSE","KILL_SWITCH"
             if action == "MOVE_SL":
                 p.sl = round(new_sl, spec.digits if spec else 5)
                 changed = True
@@ -1330,9 +1201,11 @@ class TradingOrchestrator:
                 continue
             # All paper books pay the same round-trip commission so every comparison is fair (including Net R).
             exit_px = self._paper_exit_px(p, px)
-            pnl = round(self._paper_money(p, exit_px) - self._net_take(p.symbol).commission_per_lot * p.volume, 2)
+            pnl = round(p.partial_realized+self._paper_money(p, exit_px) - self.paper_costs(p.symbol)["commission_per_lot"] * p.volume, 2)
             exit_r = ((exit_px - p.entry_price) if p.side == Side.BUY else (p.entry_price - exit_px)) / max(p.risk_dist, 1e-12)
-            net_r = round(exit_r - (comm_px / max(p.risk_dist, 1e-12)), 4)
+            initial_volume = p.initial_volume or p.volume
+            initial_risk_money = p.risk_dist/spec.tick_size*spec.tick_value*initial_volume if spec else 0
+            net_r = round(pnl/initial_risk_money,4) if initial_risk_money > 0 else 0.
             in_profit_stop = hit_sl and cur_r > 0
             reason = close_reason or (
                 "TP" if hit_tp else "TAKE" if action == "CLOSE" else "LOCK" if in_profit_stop
@@ -1346,7 +1219,7 @@ class TradingOrchestrator:
                 strategy_id=p.strategy_id,
                 regime=p.regime,
                 side=p.side,
-                volume=p.volume,
+                volume=initial_volume,
                 entry_price=p.entry_price,
                 exit_price=round(exit_px, spec.digits if spec else 5),
                 sl_price=p.sl,
@@ -1354,7 +1227,7 @@ class TradingOrchestrator:
                 open_time=p.open_time,
                 close_time=now_sec,
                 pnl_money=pnl,
-                commission=-round(self._net_take(p.symbol).commission_per_lot * p.volume, 2),
+                commission=-round(p.partial_commission+self.paper_costs(p.symbol)["commission_per_lot"] * p.volume, 2),
                 slippage_points=self.paper_costs(p.symbol)["slippage_points"],
                 pnl_r=net_r,
                 mae_r=round(p.mae_r, 4),
@@ -1367,8 +1240,10 @@ class TradingOrchestrator:
             await self.experiences.record(trade, source="PAPER", book=name, features=p.entry_features, journal=True)
             changed = True
             book.positions.pop(tk.symbol, None)
-            book.equity = round(book.equity + pnl, 2)
-            self.exit_selector.record(name, p.symbol, p.regime.value, net_r)
+            book.equity = round(book.equity + pnl-p.partial_realized, 2)
+            book.losses = book.losses+1 if pnl < 0 else 0
+            if book.losses >= self.config.risk.consecutive_loss_limit:
+                book.cooldown = now_sec+self.config.risk.consecutive_loss_cooldown_min*60
             if name == "raw":
                 await self._learn_from_unvetoed(p, net_r, pnl, now_sec)
             await self._log_decision(
@@ -1529,14 +1404,13 @@ class TradingOrchestrator:
         """Archive/wipe pre-fix virtual paper & shadow history for a clean forward test marathon."""
         deleted = await self.db.clear_paper_trades()
         start = self.config.paper.start_equity
-        self.paper_books = {k: PaperBook(equity=start) for k in PAPER_BOOKS}
+        self.paper_generation += 1
+        self.paper_books = {k: PaperBook(equity=start,day_start=start) for k in PAPER_BOOKS}
         self.shadow_positions.clear()
         self.shadow_equity = start
         self.shadow_raw_positions.clear()
         self.shadow_raw_equity = start
         self.veto_stats = {}
-        self.exit_selector = ExitStyleSelector(min_samples=self.config.exits.adaptive_min_samples)
-        self.hitrun_tuner = HitRunTuner(min_samples=self.config.paper.hit_run.adaptive_min_samples)
         self.filter_learner = FilterLearner(min_samples=self.config.filters.min_samples)
         now_ms = utc_now_ms()
         if reset_learners:
@@ -1550,7 +1424,6 @@ class TradingOrchestrator:
         await self._save_paper()
         await self._save_arena()
         await self.db.set_kv("veto_stats", self.veto_stats, now_ms)
-        await self.db.set_kv("hitrun_tuner", self.hitrun_tuner.to_dict(), now_ms)
         await self.db.set_kv("filter_stats", self.filter_learner.to_dict(), now_ms)
         await self._log_decision(
             DecisionEvent(
@@ -1616,7 +1489,7 @@ class TradingOrchestrator:
                     "profit": self._paper_money(p, px), "open_time": p.open_time,
                 })
             books[name] = {"label": PAPER_LABELS[name], "equity": book.equity, "positions": out}
-        normal = books["normal"]
+        normal = books["full"]
         # "equity"/"positions" keep the earlier shape (Normal book) for older dashboard code.
         return {"equity": normal["equity"], "positions": [p for b in books.values() for p in b["positions"]], "books": books}
 
@@ -1636,56 +1509,16 @@ class TradingOrchestrator:
             tk = self.ticks.get(pos.symbol)
             spread_px = (tk.ask - tk.bid) if tk and tk.ask > tk.bid else 0.0
             comm_px = self._commission_price(pos.symbol, spec, live_comm=meta.commission, live_vol=pos.volume)
-            spread_money = (spread_px / spec.tick_size * spec.tick_value * pos.volume) if spec.tick_size > 0 else 0.0
-            style = meta.exit_style or self._mt5_exit_style(pos.symbol, meta.regime)
-            close_tag = "HIT & RUN TAKE"
-            if style == "hitrun":
-                # MT5 profit is valued at the closing price (spread included); add swap and the
-                # round-trip commission (MT5 reports the entry side, the exit side costs the same).
-                comm = abs(meta.commission) * 2 if meta.commission else None
-                take, net = net_take(
-                    self._net_take(pos.symbol), gross_money=pos.profit, volume=pos.volume,
-                    swap=pos.swap, commission=comm, spread_money=spread_money,
-                )
-                lock_action, lock_sl = ("CLOSE" if take else "HOLD"), pos.sl
-                if not take and meta.time_stop_bars and meta.bars_held >= meta.time_stop_bars and net <= 0:
-                    lock_action, close_tag = "CLOSE", "HIT & RUN TIME STOP"
-            else:
-                lock_action, lock_sl = evaluate(
-                    self._exit_policy(), side=meta.side, entry=meta.entry_price, risk=meta.initial_risk_price,
-                    price=pos.current_price, peak_r=meta.mfe_r, sl=pos.sl, spread_px=spread_px, commission_px=comm_px,
-                )
-                if meta.tp_stages:
-                    risk = meta.initial_risk_price
-                    peak_px = meta.entry_price + meta.mfe_r * risk if meta.side == Side.BUY else meta.entry_price - meta.mfe_r * risk
-                    staged = stage_stop(side=meta.side, entry=meta.entry_price, stages=meta.tp_stages, peak_price=peak_px,
-                                        sl=lock_sl if lock_action == "MOVE_SL" else pos.sl, cost_px=spread_px + comm_px)
-                    if staged is not None:
-                        lock_action, lock_sl = "MOVE_SL", staged
-            if lock_action == "CLOSE":
-                trace = close_tag.replace(" & ", "_").replace(" ", "_")
-                if meta.rl_trace[-1] != trace:
-                    meta.rl_trace.append(trace)
-                    self.order_sm.enqueue(
-                        OrderCommand(
-                            action=OrderAction.CLOSE,
-                            symbol=pos.symbol,
-                            broker_symbol=spec.broker_symbol,
-                            ticket=pos.ticket,
-                            expires_at_ms=now_ms + 3000,
-                        )
-                    )
-                    await self._log_decision(
-                        DecisionEvent(
-                            symbol=pos.symbol, category="EXEC", tag=close_tag, strategy_id=meta.strategy_id,
-                            message=(
-                                f"#{pos.ticket} closed at net profit ${net:.2f} ({cur_r:+.2f}R), Hit & Run on {pos.symbol} {meta.regime.value}"
-                                if close_tag == "HIT & RUN TAKE" else
-                                f"#{pos.ticket} closed: not in net profit after {meta.bars_held} bars (${net:.2f}, {cur_r:+.2f}R)"
-                            ),
-                        )
-                    )
-                continue
+            lock_action, lock_sl = evaluate(
+                self._exit_policy(), side=meta.side, entry=meta.entry_price, risk=meta.initial_risk_price,
+                price=pos.current_price, peak_r=meta.mfe_r, sl=pos.sl, spread_px=spread_px, commission_px=comm_px,
+            )
+            if meta.tp_stages:
+                peak_px = meta.entry_price + (meta.mfe_r*meta.initial_risk_price if meta.side == Side.BUY else -meta.mfe_r*meta.initial_risk_price)
+                staged = stage_stop(side=meta.side,entry=meta.entry_price,stages=meta.tp_stages,peak_price=peak_px,
+                    sl=lock_sl if lock_action == "MOVE_SL" else pos.sl,cost_px=spread_px+comm_px)
+                if staged is not None:
+                    lock_action,lock_sl = "MOVE_SL",staged
             if lock_action == "MOVE_SL":
                 lock_sl = round(lock_sl, spec.digits)
                 ref = meta.last_sl_request or pos.sl
@@ -2058,7 +1891,7 @@ class TradingOrchestrator:
         )
 
     async def stop_background_tasks(self) -> None:
-        tasks = self._bg_tasks | self._supervisor_tasks
+        tasks = self._bg_tasks | self._supervisor_tasks | self._cohort_tasks
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
