@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from typing import Any, Sequence
 
@@ -10,12 +9,15 @@ import numpy as np
 
 from backend.core.models import TradeRecord, utc_now_ms
 from backend.features.dataset import META_FEATURE_NAMES
-from backend.core.config import ExperienceConfig
-from backend.evolution.experience_integrity import (
-    FEATURE_SCHEMA, EXPERIENCE_COLUMNS, opportunity_id, build_dataset,
-    dataset_arrays, canonical_outcome, select_training_rows,
-)
+from backend.evolution.optimizer import compute_timestamp_recency_weights
 from backend.storage.database import Database
+
+SOURCE_WEIGHTS: dict[str, float] = {
+    "LIVE": 1.00,
+    "PAPER": 0.85,
+    "SHADOW": 0.85,
+    "BACKTEST": 0.30,
+}
 
 ALL_SOURCES: tuple[str, ...] = ("LIVE", "PAPER", "SHADOW", "BACKTEST")
 
@@ -23,17 +25,12 @@ ALL_SOURCES: tuple[str, ...] = ("LIVE", "PAPER", "SHADOW", "BACKTEST")
 class UnifiedExperienceHub:
     """Single-door ingestion and weighted training-sample provider across all 4 data sources."""
 
-    def __init__(self, db: Database, config: ExperienceConfig | None = None) -> None:
+    def __init__(self, db: Database) -> None:
         self.db = db
-        self.config = config or ExperienceConfig()
-        if set(self.config.source_weights) != set(ALL_SOURCES) or any(
-            not np.isfinite(w) or w <= 0 for w in self.config.source_weights.values()
-        ):
-            raise ValueError("All four source weights must be positive and finite")
-        self.last_dataset: dict | None = None
 
-    def weight_for(self, source: str) -> float:
-        return self.config.source_weights[source.upper()]
+    @staticmethod
+    def weight_for(source: str) -> float:
+        return SOURCE_WEIGHTS[source.upper()]
 
     def _to_row(
         self,
@@ -42,6 +39,7 @@ class UnifiedExperienceHub:
         source: str,
         book: str,
         features: Sequence[float] | np.ndarray | None = None,
+        exp_id: str | None = None,
     ) -> tuple[Any, ...]:
         src = source.upper()
         w = self.weight_for(src)
@@ -50,25 +48,9 @@ class UnifiedExperienceHub:
             vector = np.asarray(features, dtype=np.float64)
             if vector.shape == (len(META_FEATURE_NAMES),) and np.isfinite(vector).all():
                 feat_list = vector.tolist()
-        if not 0 < trade.open_time <= trade.close_time:
-            raise ValueError("Experience requires chronological closed timestamps")
-        if not np.isfinite([trade.pnl_r, trade.pnl_money, trade.mae_r, trade.mfe_r]).all():
-            raise ValueError("Experience requires finite outcomes")
-        provenance = dict(trade.learning_context)
-        if src == "LIVE":
-            provenance["broker_verified"] = trade.broker_verified
-        decision = int(provenance.get("decision_time_utc", trade.open_time // 60 * 60))
-        if not 0 <= decision <= trade.open_time:
-            raise ValueError("Decision timestamp follows entry")
-        provenance.setdefault("attribution", "ingestion_only")
-        provenance.setdefault("environment", book if book in ("mt5_demo", "mt5_real") else src.lower())
-        provenance.setdefault("model_version", trade.version_id)
-        provenance.setdefault("config_hash", "unknown")
-        provenance.setdefault("execution_spec", None)
-        schema = provenance.get("feature_schema", FEATURE_SCHEMA if feat_list else "unknown")
-        oid = opportunity_id(trade.symbol, trade.strategy_id, trade.side.value, decision)
-        row = (
-            "",
+        eid = exp_id or f"{src.lower()}-{book}-{trade.trade_id}"
+        return (
+            eid,
             src,
             book,
             trade.symbol,
@@ -89,10 +71,7 @@ class UnifiedExperienceHub:
             1 if trade.pnl_r > 0 else 0,
             float(w),
             utc_now_ms(),
-            oid, schema, json.dumps(provenance, sort_keys=True, allow_nan=False),
         )
-        canonical = canonical_outcome(dict(zip(EXPERIENCE_COLUMNS, row)))
-        return (canonical["exp_id"], *row[1:])
 
     async def record(
         self,
@@ -120,16 +99,15 @@ class UnifiedExperienceHub:
         rows = [
             self._to_row(
                 trade, source="BACKTEST", book="training_ground", features=vector,
+                exp_id=f"bt:{trade.symbol}:{trade.strategy_id}:{trade.side.value}:{trade.open_time}",
             )
             for trade, vector in zip(trades, features, strict=True)
         ]
-        await self.db.append_backtest_experiences(rows)
+        await self.db.replace_backtest_experiences(rows)
 
     async def get_stats(self) -> dict[str, Any]:
         """Per-source experience counts, win rates, avg R, and configured trust weights."""
         raw = await self.db.get_experience_stats()
-        if self.last_dataset is None:
-            self.last_dataset = await self.db.get_kv("last_learning_dataset")
         by_src = {str(r["source"]): r for r in raw}
         sources_out: list[dict[str, Any]] = []
         total_all = 0
@@ -153,7 +131,6 @@ class UnifiedExperienceHub:
                 }
             )
         return {
-            "last_dataset": self.last_dataset,
             "total": total_all,
             "with_features": total_features,
             "sources": sources_out,
@@ -166,48 +143,35 @@ class UnifiedExperienceHub:
         half_life_days: float = 5.0,
         limit: int = 4000,
         replay: tuple[Sequence[TradeRecord], np.ndarray] | None = None,
-        config_snapshot: dict | None = None,
-        persist_snapshot: bool = True,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return chronological features, labels, and weights for outcomes known by train_cut."""
-        if limit <= 0:
-            raise ValueError("Sample limit must be positive")
-        if half_life_days <= 0 or not np.isfinite(half_life_days):
-            raise ValueError("Half life must be finite and positive")
-        rows = []
+        samples: list[tuple[int, np.ndarray, int, float]] = []
+        feature_count = len(META_FEATURE_NAMES)
         for source in ALL_SOURCES:
-            rows.extend(await self._stored_training_rows(source, train_cut, limit))
+            if replay is not None and source == "BACKTEST":
+                continue
+            rows = await self.db.list_experiences(
+                sources=[source], with_features_only=True, train_cut=train_cut, limit=limit,
+            )
+            for row in rows:
+                try:
+                    vector = np.asarray(json.loads(row["features_json"]), dtype=np.float64)
+                except (TypeError, ValueError):
+                    continue
+                if vector.shape == (feature_count,) and np.isfinite(vector).all():
+                    samples.append((row["open_time"], vector, row["label"], row["source_weight"]))
         if replay is not None:
             trades, features = replay
-            rows.extend(dict(zip(EXPERIENCE_COLUMNS, self._to_row(
-                t, source="BACKTEST", book="training_ground", features=f)))
-                for t, f in zip(trades, features, strict=True))
-        rows = await asyncio.to_thread(select_training_rows, rows, cutoff=train_cut, limit=limit)
-        payload = await asyncio.to_thread(build_dataset, rows, cutoff=train_cut, half_life=half_life_days,
-                                source_weights=self.config.source_weights,
-                                virtual_cap=self.config.virtual_to_broker_weight_cap,
-                                config_snapshot=config_snapshot or {})
-        if persist_snapshot:
-            await self.db.save_learning_dataset(payload)
-        self.last_dataset = {"dataset_id": payload["dataset_id"], **payload["diagnostics"]}
-        if persist_snapshot:
-            await self.db.set_kv("last_learning_dataset", self.last_dataset, utc_now_ms())
-        return dataset_arrays(payload)
-
-    async def _stored_training_rows(self, source: str, cutoff: int, limit: int) -> list[dict]:
-        unique = {}
-        cursor = None
-        while True:
-            page = await self.db.list_experiences(sources=[source], train_cut=cutoff, limit=500, before=cursor)
-            if not page:
-                break
-            canonical = await asyncio.to_thread(select_training_rows, page, cutoff=cutoff, limit=500)
-            for row in canonical:
-                unique.setdefault(row["exp_id"], row)
-            newest = sorted(unique.values(), key=lambda r: (r["open_time"], r["exp_id"]))[-limit:]
-            unique = {row["exp_id"]: row for row in newest}
-            oldest = page[0]  # list_experiences returns each newest-first SQL page in ascending order.
-            if len(page) < 500 or (len(newest) >= limit and oldest["open_time"] < newest[0]["open_time"]):
-                break
-            cursor = (oldest["open_time"], oldest["exp_id"])
-        return list(unique.values())
+            replay_samples = [
+                (trade.open_time, vector, int(trade.pnl_r > 0), self.weight_for("BACKTEST"))
+                for trade, vector in zip(trades, features, strict=True)
+                if trade.open_time <= trade.close_time <= train_cut
+                and vector.shape == (feature_count,) and np.isfinite(vector).all()
+            ]
+            samples.extend(sorted(replay_samples, key=lambda sample: sample[0])[-limit:])
+        if not samples:
+            return np.empty((0, feature_count)), np.empty(0, dtype=np.int64), np.empty(0)
+        samples.sort(key=lambda sample: sample[0])
+        timestamps, vectors, labels, source_weights = zip(*samples)
+        decay = compute_timestamp_recency_weights(timestamps, half_life_days=half_life_days, min_weight=0.0)
+        return np.stack(vectors), np.asarray(labels, dtype=np.int64), np.asarray(source_weights) * decay

@@ -38,7 +38,6 @@ from backend.core.models import (
 from backend.evolution.bandit import ContextualBanditRL
 from backend.evolution.champion_gate import ChampionChallengerGate
 from backend.evolution.experience_hub import UnifiedExperienceHub
-from backend.evolution.experience_integrity import entry_provenance
 from backend.evolution.llm_reflector import LLMReflectionAnalyst
 from backend.llm.router import LLMRouter
 from backend.engine.exit_policy import NetTake, ProfitLock, evaluate, net_take, stage_stop
@@ -89,7 +88,6 @@ class ShadowPosition:
     ichi_m15: int = 0  # M15 Ichimoku checklist score signed with the trade (-5..+5)
     tp_stages: list[float] = field(default_factory=list)  # staged targets before tp (Normal and No Veto books)
     entry_features: list[float] = field(default_factory=list)
-    learning_context: dict = field(default_factory=dict)
 
 
 PAPER_VERSION = "PAPER"  # Normal book (kept for journal compatibility)
@@ -167,7 +165,7 @@ class TradingOrchestrator:
         self.llm = llm_router if llm_router is not None else LLMRouter.from_env(".env")
         self.env = env
         self.db = db
-        self.experiences = UnifiedExperienceHub(db, config.experiences)
+        self.experiences = UnifiedExperienceHub(db)
 
         # Core state & specs
         self.specs: dict[str, SymbolSpec] = {
@@ -355,7 +353,6 @@ class TradingOrchestrator:
 
     def apply_active_config(self, cfg: TradingConfig) -> None:
         self.config = cfg
-        self.experiences.config = cfg.experiences
         self.supervisor.settings = _supervisor_settings(cfg)
         self.risk.config = cfg.risk
         self.shields.config = cfg.shields
@@ -504,10 +501,6 @@ class TradingOrchestrator:
             await self._learn_broker_costs(closed_trades)
         for tr in closed_trades:
             if tr.broker_verified:
-                tr.learning_context = {**tr.learning_context, "broker_execution": {
-                    "position_ticket": tr.ticket, "trade_id": tr.trade_id,
-                    "verified_close": True, "commission": tr.commission,
-                    "slippage_points": tr.slippage_points}}
                 await self.experiences.record(
                     tr, source="LIVE", book="mt5_demo" if req.account.is_demo else "mt5_real",
                     features=tr.entry_features, journal=True,
@@ -732,12 +725,6 @@ class TradingOrchestrator:
             "ichi_m15": int(ichi_m15 * side_sign),
         }
         entry_features = feat_vec.tolist()
-        learning_context = entry_provenance(
-            self.config, self.gate.active_snapshot.version_id, bar.timestamp - self.server_offset_sec,
-            spec, environment="simulator" if self.config.app.trading_mode == TradingMode.SIMULATOR else
-            ("mt5_demo" if self.account.is_demo else "mt5_real"))
-        learning_context["model_components"] = {"dl": self.gate.active_snapshot.version_id if self.dl_net.trained else "untrained",
-                                                 "ml": self.gate.active_snapshot.version_id if self.ml_labeler.trained else "untrained"}
         ml_prob = self.ml_labeler.predict_win_probability(feat_vec)
         dl_align = dl_pred.prob_up if best_sig.side == Side.BUY else dl_pred.prob_down
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -797,7 +784,7 @@ class TradingOrchestrator:
             # Every risk-approved setup, before (and regardless of) the supervisor & entry filters (both Normal & Hit & Run).
             await self._open_paper_position(
                 sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts,
-                books=RAW_BOOKS, veto="PENDING" if reviewed else "NONE", context=entry_ctx, entry_features=entry_features, learning_context=learning_context,
+                books=RAW_BOOKS, veto="PENDING" if reviewed else "NONE", context=entry_ctx, entry_features=entry_features,
             )
         # Direction, regime and session filters: after the No Veto books, so they keep seeing every setup.
         block = self._entry_filter(entry_ctx, strategy_id=best_sig.strategy_id, regime=assess.regime.value)
@@ -855,7 +842,7 @@ class TradingOrchestrator:
                     )
                     return
                 risk_dec.volume = new_vol
-            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note, entry_features=entry_features, learning_context=learning_context)
+            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note, entry_features=entry_features)
             return
         if per_trade_llm:
             if sym in self._supervising:
@@ -883,18 +870,18 @@ class TradingOrchestrator:
             )
             self.active_thought = f"{sym} {best_sig.side.value} via {best_sig.strategy_id} — waiting for supervisor"
             task = asyncio.create_task(
-                self._supervise_then_finalize(ctx, sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, entry_features=entry_features, learning_context=learning_context)
+                self._supervise_then_finalize(ctx, sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, entry_features=entry_features)
             )
             self._supervisor_tasks.add(task)
             task.add_done_callback(self._supervisor_tasks.discard)
             return
 
-        await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, entry_features=entry_features, learning_context=learning_context)
+        await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, entry_features=entry_features)
 
     async def _supervise_then_finalize(
         self, ctx: str, sym: str, best_sig: Any, risk_dec: Any, assess: Any, spec: SymbolSpec,
         ml_prob: float, dl_align: float, b_weight: float, spread_pts: float, lat_ms: float,
-        *, entry_features: list[float] | None = None, learning_context: dict | None = None,
+        *, entry_features: list[float] | None = None,
     ) -> None:
         try:
             verdict = await self.supervisor.review(ctx)
@@ -942,7 +929,7 @@ class TradingOrchestrator:
                                       side=best_sig.side.value, message=f"Price moved >{self.config.supervisor.max_price_drift_atr} ATR against entry while reviewing{note}")
                     )
                     return
-            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note, entry_features=entry_features, learning_context=learning_context)
+            await self._finalize_entry(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, b_weight, spread_pts, lat_ms, note, entry_features=entry_features)
         except Exception as exc:  # never let a background review crash the engine
             await self._log_decision(
                 DecisionEvent(symbol=sym, category="BLOCK", tag="SUPERVISOR ERROR", message=str(exc)[:200])
@@ -953,11 +940,11 @@ class TradingOrchestrator:
     async def _finalize_entry(
         self, sym: str, best_sig: Any, risk_dec: Any, assess: Any, spec: SymbolSpec,
         ml_prob: float, dl_align: float, b_weight: float, spread_pts: float, lat_ms: float, note: str = "",
-        *, entry_features: list[float] | None = None, learning_context: dict | None = None,
+        *, entry_features: list[float] | None = None,
     ) -> None:
         tick = self.ticks.get(sym)
         if self.config.paper.enabled:
-            await self._open_paper_position(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts, books=VETOED_BOOKS, entry_features=entry_features, learning_context=learning_context)
+            await self._open_paper_position(sym, best_sig, risk_dec, assess, spec, ml_prob, dl_align, spread_pts, books=VETOED_BOOKS, entry_features=entry_features)
         # In SHADOW_ONLY mode, log & skip real MT5 dispatch
         if self.config.app.trading_mode == TradingMode.SHADOW_ONLY:
             await self._log_decision(
@@ -988,9 +975,6 @@ class TradingOrchestrator:
                 volume, sl, ts_bars = plan.volume, plan.sl, plan.arm.time_stop_bars
                 note += f" | Hit & Run: SL {plan.sl}, max loss ${plan.max_loss:.2f}, {plan.arm.label()}"
 
-        learning_context = {**(learning_context or {}), "entry_execution": {
-            "exit_style": style, "volume": volume, "sl": sl, "time_stop_bars": ts_bars,
-            "ea_version": self.hard_guard.ea_version}}
         # Dispatch idempotent OrderCommand to MT5 EA
         now_ms = utc_now_ms()
         cmd = OrderCommand(
@@ -1016,7 +1000,7 @@ class TradingOrchestrator:
             bandit_weight=b_weight,
             spread_at_entry=spread_pts,
             exit_style=style,
-            entry_features=entry_features, learning_context=learning_context,
+            entry_features=entry_features,
             time_stop_bars=ts_bars,
             tp_stages=self._stages_inside(best_sig, best_sig.entry_price, risk_dec.adjusted_tp) if style != "hitrun" else [],
         )
@@ -1063,7 +1047,7 @@ class TradingOrchestrator:
         self, sym: str, sig: Any, risk_dec: Any, assess: Any, spec: SymbolSpec,
         ml_prob: float, dl_align: float, spread_pts: float,
         books: tuple[str, ...] = VETOED_BOOKS, veto: str = "", context: dict[str, Any] | None = None,
-        *, entry_features: list[float] | None = None, learning_context: dict | None = None,
+        *, entry_features: list[float] | None = None,
     ) -> None:
         """Fill a trade virtually at bid/ask in the given paper books (one position per symbol)."""
         ctx = context or {}
@@ -1102,7 +1086,6 @@ class TradingOrchestrator:
                 spread_pts=spread_pts,
                 version_id=PAPER_BOOKS[name],
                 entry_features=list(entry_features or []),
-                learning_context={**(learning_context or {}), "environment": "simulator" if self.config.app.trading_mode == TradingMode.SIMULATOR else "paper", "policy_book": name},
                 volume=p_vol,
                 veto=veto if name == "raw" else "",
                 time_stop_bars=p_ts,
@@ -1381,7 +1364,6 @@ class TradingOrchestrator:
                 dl_confidence=p.dl_conf,
                 exit_reason=reason,
             )
-            trade.learning_context = p.learning_context
             await self.experiences.record(trade, source="PAPER", book=name, features=p.entry_features, journal=True)
             changed = True
             book.positions.pop(tk.symbol, None)
@@ -1882,11 +1864,6 @@ class TradingOrchestrator:
         if ml_p < effective_ml_cutoff(shadow_cfg.ai.ml_min_probability, sig_rr):
             return
 
-        learning_context = entry_provenance(
-            shadow_cfg, cand.version_id, bars[-1].timestamp - self.server_offset_sec, spec,
-            environment="simulator" if self.config.app.trading_mode == TradingMode.SIMULATOR else "shadow")
-        learning_context["model_components"] = {"dl": cand.version_id if sh_dl is self.shadow_dl_net else self.gate.active_snapshot.version_id,
-                                                 "ml": cand.version_id if sh_ml is self.shadow_ml_labeler else self.gate.active_snapshot.version_id}
         base_ver = cand.version_id
         stages = self._stages_inside(best, entry, best.tp_price)
         changed = False
@@ -1909,7 +1886,6 @@ class TradingOrchestrator:
                 volume=1.0,
                 version_id=f"{base_ver}-raw",
                 entry_features=feat.tolist(),
-                learning_context=learning_context,
                 tp_stages=list(stages),
             )
             changed = True
@@ -1950,7 +1926,6 @@ class TradingOrchestrator:
                         volume=round(size_mult, 2),
                         version_id=base_ver,
                         entry_features=feat.tolist(),
-                        learning_context=learning_context,
                         tp_stages=list(stages),
                     )
                     changed = True
@@ -2031,7 +2006,6 @@ class TradingOrchestrator:
                 dl_confidence=spos.dl_conf,
                 exit_reason="TP" if hit_tp else ("LOCK" if in_profit_stop else ("SL" if hit_sl else "TIME_EXPIRY")),
             )
-            tr.learning_context = spos.learning_context
             await self.experiences.record(
                 tr, source="SHADOW", book="shadow_raw" if is_raw else "shadow", features=spos.entry_features, journal=True,
             )
@@ -2126,7 +2100,6 @@ class TradingOrchestrator:
             samples = await self.experiences.training_samples(
                 train_cut=cutoff, half_life_days=config.evolution.recency_half_life_days,
                 replay=(replay_trades, replay_x) if dry_run else None,
-                config_snapshot=config.model_dump(mode="json"), persist_snapshot=not dry_run,
             )
             recent_trades = [] if research else await self.db.list_trades(limit=60, max_close_time=cutoff)
             reflection = None if research else await self.reflector.reflect(recent_trades, config)
@@ -2172,8 +2145,7 @@ class TradingOrchestrator:
 
             if reflection is not None:
                 reflection.gate_status = "IN_SHADOW" if candidate_status == "SHADOWING" else "REJECTED"
-                if not dry_run:
-                    await self.db.save_reflection(reflection)
+                await self.db.save_reflection(reflection)
             result = {
                 "status": "completed",
                 "challenger_status": candidate_status,
@@ -2185,7 +2157,6 @@ class TradingOrchestrator:
                 "ml_decision": wfo.ml_decision,
                 "training_bars": {symbol: len(bars) for symbol, bars in bars_map.items()},
                 "train_cut_utc": cutoff,
-                "learning_dataset": self.experiences.last_dataset,
             }
             if research:
                 audit = await self._training_compute(
@@ -2195,10 +2166,8 @@ class TradingOrchestrator:
                     dry_run=dry_run, challenger_status=candidate_status,
                 )
                 audit["train_cut_utc"] = cutoff
-                audit["learning_dataset"] = self.experiences.last_dataset
                 if persist_audit:
-                    if not dry_run:
-                        await self.db.set_kv("last_research_audit", audit, utc_now_ms())
+                    await self.db.set_kv("last_research_audit", audit, utc_now_ms())
                     self.last_research_audit = audit
                 result["audit"] = audit
             if candidate is not None:

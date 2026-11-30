@@ -16,7 +16,6 @@ from backend.core.models import (
 from backend.engine.filters import TREND_STRATEGIES, htf_bucket
 from backend.evolution.meta_labeler import CalibratedMetaLabeler, effective_ml_cutoff
 from backend.evolution.sequence_net import SequenceConvNet
-from backend.evolution.experience_integrity import entry_provenance, fingerprint
 from backend.features.dataset import META_FEATURE_NAMES, build_sequence_tensor, extract_meta_features
 from backend.features import ichimoku
 from backend.features.daylevels import prev_day_series
@@ -75,9 +74,6 @@ class CausalBacktester:
             if len(bars) < 60:
                 continue
             spec = sym_specs.get(symbol, DEFAULT_SPECS["XAUUSD"])
-            replay_provenance = entry_provenance(config, config.app.version, 0, spec, environment="historical_replay")
-            replay_provenance["model_components"] = {"dl_used": bool(dl_net and dl_net.trained), "ml_used": bool(ml_labeler and ml_labeler.trained)}
-            replay_provenance["dataset_hash"] = fingerprint([b.model_dump(mode="json") for b in bars])
             # Higher-timeframe direction known at each bar (completed M15/H1 bars only).
             m15_bias = htf_bias_series(bars, 15)
             h1_bias = htf_bias_series(bars, 60)
@@ -245,9 +241,6 @@ class CausalBacktester:
                 trades.append(
                     TradeRecord(
                         is_shadow=True,
-                        learning_context={**replay_provenance,
-                            "decision_time_utc": bars[i].timestamp - self.server_offset_sec,
-                            "replay_assumptions": {"slippage_points": self.slippage_points, "data": "M1_OHLC"}},
                         version_id=config.app.version,
                         symbol=symbol,
                         strategy_id=best_sig.strategy_id,

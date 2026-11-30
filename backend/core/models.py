@@ -288,7 +288,6 @@ class TradeRecord(BaseModel):
     exit_reason: str = "TP"
     rl_exit_trace: str = "HOLD"
     entry_features: list[float] = Field(default_factory=list, exclude=True)
-    learning_context: dict[str, Any] = Field(default_factory=dict, exclude=True)
     broker_verified: bool = Field(default=False, exclude=True)
 
 

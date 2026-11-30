@@ -78,14 +78,6 @@ class AIConfig(BaseModel):
     rl_exit_partial_trigger_r: float = 1.50
 
 
-class ExperienceConfig(BaseModel):
-    source_weights: dict[str, float] = Field(default_factory=lambda: {
-        "LIVE": 1.0, "PAPER": 0.85, "SHADOW": 0.85, "BACKTEST": 0.30,
-    })
-    # When broker labels exist, total virtual learning mass cannot exceed this multiple.
-    virtual_to_broker_weight_cap: float = Field(default=1.0, gt=0, allow_inf_nan=False)
-
-
 class EvolutionConfig(BaseModel):
     schedule_interval_minutes: int = 1440  # 24h retrain cadence (reduces multiple-testing selection bias)
     min_bars_for_wfo: int = 220
@@ -190,7 +182,6 @@ class FiltersConfig(BaseModel):
 
 
 class TradingConfig(BaseModel):
-    experiences: ExperienceConfig = Field(default_factory=ExperienceConfig)
     app: AppConfig = Field(default_factory=AppConfig)
     instruments: InstrumentsConfig = Field(default_factory=InstrumentsConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
