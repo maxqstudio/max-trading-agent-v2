@@ -71,8 +71,54 @@ class SupervisorSetupRequest(BaseModel):
 class ExitSetupRequest(BaseModel):
     model_config = {"extra": "forbid"}
     be_at_r: float | None = Field(default=None, ge=0.1, le=3.0)
+    be_offset_r: float | None = Field(default=None, ge=0.0, le=0.5)
     trail_start_r: float | None = Field(default=None, ge=0.2, le=5.0)
     trail_dist_r: float | None = Field(default=None, ge=0.05, le=3.0)
+    max_hold_min: int | None = Field(default=None, ge=15, le=480)
+    rl_exit_enabled: bool | None = None
+    rl_exit_be_trigger_r: float | None = Field(default=None, ge=0.2, le=3.0)
+    rl_exit_trail_trigger_r: float | None = Field(default=None, ge=0.4, le=4.0)
+    rl_exit_partial_trigger_r: float | None = Field(default=None, ge=0.5, le=5.0)
+
+
+class StrategyItemUpdate(BaseModel):
+    enabled: bool | None = None
+    sl_atr_mult: float | None = Field(default=None, ge=0.5, le=5.0)
+    tp_atr_mult: float | None = Field(default=None, ge=0.8, le=8.0)
+
+
+class StrategiesSetupRequest(BaseModel):
+    strategies: dict[str, StrategyItemUpdate] = Field(default_factory=dict)
+
+
+class ShieldsSetupRequest(BaseModel):
+    rollover_blackout_enabled: bool | None = None
+    rollover_start_utc: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    rollover_end_utc: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    news_blackout_enabled: bool | None = None
+    news_buffer_minutes: int | None = Field(default=None, ge=0, le=240)
+    spread_anomaly_multiplier: float | None = Field(default=None, ge=1.2, le=10.0)
+    shock_bar_atr_multiplier: float | None = Field(default=None, ge=1.5, le=10.0)
+    shock_cooldown_minutes: int | None = Field(default=None, ge=1, le=120)
+    friday_flatten_enabled: bool | None = None
+    friday_flatten_utc: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+
+
+class CalibrationSetupRequest(BaseModel):
+    ml_min_probability: float | None = Field(default=None, ge=0.40, le=0.85)
+    schedule_interval_minutes: int | None = Field(default=None, ge=60, le=10080)
+    train_window_bars: int | None = Field(default=None, ge=2000, le=80640)
+    recency_half_life_days: float | None = Field(default=None, ge=1.0, le=30.0)
+    dl_min_oos_gain: float | None = Field(default=None, ge=0.001, le=0.05)
+    ml_min_oos_gain: float | None = Field(default=None, ge=0.001, le=0.05)
+    oos_min_profit_factor: float | None = Field(default=None, ge=0.80, le=2.0)
+    oos_max_drawdown_pct: float | None = Field(default=None, ge=1.0, le=25.0)
+    monte_carlo_p95_max_dd_pct: float | None = Field(default=None, ge=2.0, le=40.0)
+
+
+class InstrumentsSetupRequest(BaseModel):
+    entry_symbols: list[str] | None = Field(default=None, min_length=1, max_length=12)
+    order_ttl_ms: int | None = Field(default=None, ge=300, le=10000)
 
 
 class FilterSetupRequest(BaseModel):
@@ -191,8 +237,25 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
 
     @api.get("/setup")
     async def get_setup() -> dict[str, Any]:
-        return {"llm": llm_view(), "supervisor": supervisor_view(), "mt5": mt5_view(), "safety": safety_view(), "costs": costs_view(),
-                "filters": orch.filters_view(), "paper": {"start_equity": orch.config.paper.start_equity}}
+        return {
+            "llm": llm_view(),
+            "supervisor": supervisor_view(),
+            "mt5": mt5_view(),
+            "safety": safety_view(),
+            "costs": costs_view(),
+            "filters": orch.filters_view(),
+            "exits": orch.config.exits.model_dump(),
+            "strategies": orch.config.strategies,
+            "shields": orch.config.shields.model_dump(),
+            "ai": orch.config.ai.model_dump(),
+            "evolution": orch.config.evolution.model_dump(),
+            "instruments": orch.config.instruments.model_dump(),
+            "paper": {
+                "start_equity": orch.config.paper.start_equity,
+                "max_hold_min": orch.config.paper.max_hold_min,
+                "enabled": orch.config.paper.enabled,
+            },
+        }
 
     @api.put("/setup/filters")
     async def put_filters(req: FilterSetupRequest) -> dict[str, Any]:
@@ -332,13 +395,98 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
 
     @api.put("/setup/exits")
     async def put_exits(req: ExitSetupRequest) -> dict[str, Any]:
-        ex = orch.config.exits.model_copy(update={
-            k: v for k, v in {"be_at_r": req.be_at_r, "trail_start_r": req.trail_start_r, "trail_dist_r": req.trail_dist_r}.items()
+        exit_updates = {
+            k: v
+            for k, v in {
+                "be_at_r": req.be_at_r,
+                "be_offset_r": req.be_offset_r,
+                "trail_start_r": req.trail_start_r,
+                "trail_dist_r": req.trail_dist_r,
+            }.items()
             if v is not None
-        })
-        orch.config.exits = ex
-        save_local_config("exits", ex.model_dump())
-        return {"exits": ex.model_dump()}
+        }
+        if exit_updates:
+            orch.config.exits = orch.config.exits.model_copy(update=exit_updates)
+            save_local_config("exits", orch.config.exits.model_dump())
+        if req.max_hold_min is not None:
+            orch.config.paper = orch.config.paper.model_copy(update={"max_hold_min": req.max_hold_min})
+            save_local_config("paper", orch.config.paper.model_dump())
+        ai_updates = {
+            k: v
+            for k, v in {
+                "rl_exit_enabled": req.rl_exit_enabled,
+                "rl_exit_be_trigger_r": req.rl_exit_be_trigger_r,
+                "rl_exit_trail_trigger_r": req.rl_exit_trail_trigger_r,
+                "rl_exit_partial_trigger_r": req.rl_exit_partial_trigger_r,
+            }.items()
+            if v is not None
+        }
+        if ai_updates:
+            orch.config.ai = orch.config.ai.model_copy(update=ai_updates)
+            save_local_config("ai", orch.config.ai.model_dump())
+        orch.apply_active_config(orch.config)
+        return {
+            "exits": orch.config.exits.model_dump(),
+            "paper": {"start_equity": orch.config.paper.start_equity, "max_hold_min": orch.config.paper.max_hold_min},
+            "ai": orch.config.ai.model_dump(),
+        }
+
+    @api.put("/setup/strategies")
+    async def put_strategies(req: StrategiesSetupRequest) -> dict[str, Any]:
+        updated = {k: dict(v) for k, v in orch.config.strategies.items()}
+        for sid, patch in req.strategies.items():
+            if sid not in updated:
+                raise HTTPException(status_code=400, detail=f"Unknown strategy: {sid}")
+            if patch.enabled is not None:
+                updated[sid]["enabled"] = bool(patch.enabled)
+            if patch.sl_atr_mult is not None and "sl_atr_mult" in updated[sid]:
+                updated[sid]["sl_atr_mult"] = round(float(patch.sl_atr_mult), 2)
+            if patch.tp_atr_mult is not None and "tp_atr_mult" in updated[sid]:
+                updated[sid]["tp_atr_mult"] = round(float(patch.tp_atr_mult), 2)
+        orch.config.strategies = updated
+        orch.apply_active_config(orch.config)
+        save_local_config("strategies", updated)
+        return {"strategies": updated}
+
+    @api.put("/setup/shields")
+    async def put_shields(req: ShieldsSetupRequest) -> dict[str, Any]:
+        changes = req.model_dump(exclude_none=True)
+        sh = orch.config.shields
+        for k, v in changes.items():
+            setattr(sh, k, v)
+        orch.apply_active_config(orch.config)
+        save_local_config("shields", sh.model_dump())
+        return {"shields": sh.model_dump()}
+
+    @api.put("/setup/calibration")
+    async def put_calibration(req: CalibrationSetupRequest) -> dict[str, Any]:
+        changes = req.model_dump(exclude_none=True)
+        ml_prob = changes.pop("ml_min_probability", None)
+        if ml_prob is not None:
+            orch.config.ai = orch.config.ai.model_copy(update={"ml_min_probability": round(float(ml_prob), 3)})
+            save_local_config("ai", orch.config.ai.model_dump())
+        if changes:
+            orch.config.evolution = orch.config.evolution.model_copy(update=changes)
+            save_local_config("evolution", orch.config.evolution.model_dump())
+        orch.apply_active_config(orch.config)
+        return {"ai": orch.config.ai.model_dump(), "evolution": orch.config.evolution.model_dump()}
+
+    @api.put("/setup/instruments")
+    async def put_instruments(req: InstrumentsSetupRequest) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if req.entry_symbols is not None:
+            allowed = set(orch.config.instruments.symbols)
+            cleaned = [s.strip().upper() for s in req.entry_symbols if s.strip().upper() in allowed]
+            if not cleaned:
+                raise HTTPException(status_code=400, detail="Select at least one valid symbol")
+            updates["entry_symbols"] = list(dict.fromkeys(cleaned))
+        if req.order_ttl_ms is not None:
+            updates["order_ttl_ms"] = int(req.order_ttl_ms)
+        if updates:
+            orch.config.instruments = orch.config.instruments.model_copy(update=updates)
+            orch.apply_active_config(orch.config)
+            save_local_config("instruments", orch.config.instruments.model_dump())
+        return {"instruments": orch.config.instruments.model_dump(), "mt5": mt5_view()}
 
     @api.put("/setup/supervisor")
     async def put_supervisor(req: SupervisorSetupRequest) -> dict[str, Any]:

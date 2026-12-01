@@ -13,8 +13,9 @@ from backend.llm.router import LLMRouter
 from backend.storage.database import Database
 
 
-def test_e2e_authenticated_bridge_simulation_evolution_and_kill_switch(tmp_path: Path) -> None:
-    cfg = load_trading_config()
+def test_e2e_authenticated_bridge_simulation_evolution_and_kill_switch(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_trading_config(Path(__file__).resolve().parent.parent / "config" / "default.yaml", local_path=None)
+    monkeypatch.chdir(tmp_path)
     cfg.instruments.entry_symbols = None  # Exercise all-symbol discovery and bridge compatibility.
     cfg.app.database_path = str(tmp_path / "e2e.db")
     cfg.app.snapshots_dir = str(tmp_path / "snaps")

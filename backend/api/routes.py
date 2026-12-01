@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from backend.core.config import save_local_config
 from backend.core.models import BridgeSyncRequest, BridgeSyncResponse, ParameterPatch, TradingMode
 from backend.core.safety import is_strong_token
 from backend.core.security import apply_safe_patches, verify_bridge_token, verify_shared_token
@@ -16,12 +17,17 @@ from backend.engine.orchestrator import TradingOrchestrator
 
 class RiskUpdateRequest(BaseModel):
     risk_per_trade_pct: float | None = None
+    min_risk_pct: float | None = None
+    max_risk_pct: float | None = None
+    half_kelly_enabled: bool | None = None
     max_daily_drawdown_pct: float | None = None
     max_spread_atr_ratio: float | None = None
     max_cost_to_risk_ratio: float | None = None
     max_concurrent_positions: int | None = None
     max_usd_correlated_positions: int | None = None
+    consecutive_loss_limit: int | None = None
     consecutive_loss_cooldown_min: int | None = None
+    min_rr_ratio: float | None = None
     ml_min_probability: float | None = None
     rollover_blackout_enabled: bool | None = None
     news_blackout_enabled: bool | None = None
@@ -260,6 +266,16 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
                 patches.append(ParameterPatch(path=cfg_path, old_value=0.0, new_value=float(val), rationale="Operator update"))
 
         updated_cfg, applied = apply_safe_patches(orchestrator.config, patches)
+        if req.min_risk_pct is not None:
+            updated_cfg.risk.min_risk_pct = round(max(0.05, min(1.0, float(req.min_risk_pct))), 3)
+        if req.max_risk_pct is not None:
+            updated_cfg.risk.max_risk_pct = round(max(updated_cfg.risk.min_risk_pct, min(1.5, float(req.max_risk_pct))), 3)
+        if req.half_kelly_enabled is not None:
+            updated_cfg.risk.half_kelly_enabled = bool(req.half_kelly_enabled)
+        if req.consecutive_loss_limit is not None:
+            updated_cfg.risk.consecutive_loss_limit = max(1, min(10, int(req.consecutive_loss_limit)))
+        if req.min_rr_ratio is not None:
+            updated_cfg.risk.min_rr_ratio = round(max(1.0, min(4.0, float(req.min_rr_ratio))), 2)
         if req.rollover_blackout_enabled is not None:
             updated_cfg.shields.rollover_blackout_enabled = req.rollover_blackout_enabled
         if req.news_blackout_enabled is not None:
@@ -271,6 +287,11 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
 
         orchestrator.apply_active_config(updated_cfg)
         orchestrator.gate.active_config = updated_cfg
+        save_local_config("risk", updated_cfg.risk.model_dump())
+        if req.ml_min_probability is not None:
+            save_local_config("ai", updated_cfg.ai.model_dump())
+        if any(x is not None for x in (req.rollover_blackout_enabled, req.news_blackout_enabled, req.friday_flatten_enabled)):
+            save_local_config("shields", updated_cfg.shields.model_dump())
         return {"applied_patches": [p.model_dump() for p in applied], "risk": updated_cfg.risk.model_dump()}
 
     # --- Operator Controls (Mode, Pause, Shield Toggle, Manual Close, Two-Step Kill-Switch) ---
