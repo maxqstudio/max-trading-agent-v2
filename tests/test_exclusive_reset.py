@@ -1,9 +1,13 @@
 import json
 import sqlite3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from backend.core.models import Bar, MarketRegime, Side, TradeRecord
 from backend.storage.database import Database
-from scripts.reset_exclusive_paper_data import reset_data
+from reset_exclusive_paper_data import reset_data
 
 
 async def test_reset_keeps_bars_and_broker_history_but_removes_old_training(tmp_path):
