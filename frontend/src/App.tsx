@@ -10,7 +10,6 @@ import {
   OctagonAlert,
   Pause,
   Play,
-  RefreshCw,
   Settings,
   Shield,
   ShieldAlert,
@@ -18,7 +17,6 @@ import {
 import { api, useLiveTelemetry } from './api/client';
 import { SignalDiagnostics } from './components/SignalDiagnostics';
 import { BrainView } from './components/BrainView';
-import { EvolutionView } from './components/EvolutionView';
 import { ForensicsView } from './components/ForensicsView';
 import { KillSwitchModal } from './components/KillSwitchModal';
 import { LiveCandleChart, toChartPosition } from './components/LiveCandleChart';
@@ -32,7 +30,7 @@ import type { DecisionEvent } from './types/trading';
 import { BullishLogo } from './components/BullishLogo';
 import { human, humanText } from './labels';
 
-type TabId = 'cockpit' | 'brain' | 'evolution' | 'research' | 'report' | 'journal' | 'risk' | 'setup';
+type TabId = 'cockpit' | 'brain' | 'research' | 'report' | 'journal' | 'risk' | 'setup';
 
 // Result of a closed trade in the execution stream: from metadata, or parsed from older messages.
 function tradeResult(d: DecisionEvent): number | null {
@@ -237,8 +235,7 @@ export default function App() {
           {[
             { id: 'cockpit' as TabId, label: 'Execution Cockpit', icon: LayoutGrid },
             { id: 'brain' as TabId, label: 'AI Signal Diagnostics', icon: Cpu },
-            { id: 'evolution' as TabId, label: 'Models & Calibration', icon: RefreshCw },
-            { id: 'research' as TabId, label: 'Training Ground', icon: FlaskConical },
+            { id: 'research' as TabId, label: 'Calibration & Lab', icon: FlaskConical },
             { id: 'report' as TabId, label: 'Performance Report', icon: BarChart3 },
             { id: 'journal' as TabId, label: 'Trade Forensics', icon: FileText },
             { id: 'risk' as TabId, label: 'Risk, Shields & MT5', icon: Shield },
@@ -465,7 +462,6 @@ export default function App() {
           )}
 
           {tab === 'brain' && <div className="space-y-3"><BrainView symbols={symbols} /><SignalDiagnostics symbols={symbols} /></div>}
-          {tab === 'evolution' && <EvolutionView onToast={showToast} />}
           {tab === 'research' && <ResearchView symbols={symbols} onToast={showToast} />}
           {tab === 'report' && (
             <div className="space-y-3">
