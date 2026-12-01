@@ -189,7 +189,7 @@ export interface LiveStateSnapshot {
 }
 
 export interface PaperPosition {
-  book?: 'normal' | 'hitrun' | 'raw' | 'raw_hitrun';
+  book?: 'full' | 'veto';
   label?: string;
   symbol: string;
   side: 'BUY' | 'SELL';
@@ -257,6 +257,9 @@ export interface LLMBrief {
 }
 
 export interface TradeRecord {
+  execution_origin?: string;
+  mode_label?: string;
+  paper_components?: { ml: boolean; dl: boolean } | null;
   trade_id: string;
   ticket: number;
   is_shadow: boolean;

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from typing import Any
 
 import numpy as np
@@ -113,10 +114,12 @@ class ContextualBanditRL:
         return rows
 
     def to_dict(self) -> dict[str, Any]:
-        return {"gamma": self.gamma, "arms": self._arms}
+        return {"gamma": self.gamma, "arms": self._arms, "rng_state":deepcopy(self.rng.bit_generator.state)}
 
     def load_dict(self, payload: dict[str, Any]) -> None:
         if not payload:
             return
         self.gamma = float(payload.get("gamma", self.gamma))
         self._arms = payload.get("arms", {})
+        if "rng_state" in payload:
+            self.rng.bit_generator.state=payload["rng_state"]

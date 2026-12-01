@@ -112,7 +112,9 @@ def _orch(tmp_path: Path):
 
 def test_calendar_from_mt5_blocks_entries_around_news_and_offset_is_kept(tmp_path: Path):
     orch, db = _orch(tmp_path)
-    now = int(utc_now_ms() // 1000)
+    from datetime import timedelta
+    evaluation_time = datetime.now(timezone.utc).replace(hour=12,minute=0,second=0,microsecond=0)+timedelta(days=1)
+    now = int(evaluation_time.timestamp())
 
     async def run():
         await db.connect()
@@ -124,8 +126,8 @@ def test_calendar_from_mt5_blocks_entries_around_news_and_offset_is_kept(tmp_pat
                 calendar=[CalendarEvent(title="Non-Farm Payrolls", currency="USD", time_utc=now + 300)],
             )
             await orch.handle_bridge_sync(req)
-            v1 = orch.shields.evaluate("XAUUSD", 10.0, datetime.now(timezone.utc))
-            v2 = orch.shields.evaluate("EURJPY", 10.0, datetime.now(timezone.utc))
+            v1 = orch.shields.evaluate("XAUUSD", 10.0, evaluation_time)
+            v2 = orch.shields.evaluate("EURJPY", 10.0, evaluation_time)
             view = orch.filters_view()
             offset_saved = await db.get_kv("server_offset_sec")
             return v1, v2, view, offset_saved
@@ -154,9 +156,9 @@ def test_no_veto_book_still_learns_when_a_filter_blocks(tmp_path: Path):
                 "XAUUSD", SimpleNamespace(side=Side.BUY, strategy_id="s", atr=1.0),
                 SimpleNamespace(volume=0.1, adjusted_sl=2645.0, adjusted_tp=2660.0),
                 SimpleNamespace(regime=MarketRegime.RANGING), orch.specs["XAUUSD"], 0.6, 0.6, 10.0,
-                books=("raw",), veto="NONE", context=ctx,
+                books=("full",), veto="NONE", context=ctx,
             )
-            p = orch.paper_books["raw"].positions["XAUUSD"]
+            p = orch.paper_books["full"].positions["XAUUSD"]
             assert (p.htf_h1, p.session) == (-1, "london")
             await orch._update_paper_positions_on_tick(
                 TickSnapshot(symbol="XAUUSD", bid=2644.0, ask=2644.1, spread_points=10), int(utc_now_ms() // 1000)

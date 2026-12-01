@@ -69,18 +69,10 @@ class SupervisorSetupRequest(BaseModel):
 
 
 class ExitSetupRequest(BaseModel):
+    model_config = {"extra": "forbid"}
     be_at_r: float | None = Field(default=None, ge=0.1, le=3.0)
     trail_start_r: float | None = Field(default=None, ge=0.2, le=5.0)
     trail_dist_r: float | None = Field(default=None, ge=0.05, le=3.0)
-    hit_min_net_profit: float | None = Field(default=None, ge=0.0, le=100.0)
-    hit_min_cost_multiple: float | None = Field(default=None, ge=0.0, le=10.0)
-    hit_own_stop: bool | None = None
-    hit_max_loss_mult: float | None = Field(default=None, ge=1.0, le=20.0)
-    hit_sl_atr_mult: float | None = Field(default=None, ge=0.2, le=5.0)
-    hit_sl_min_spread_mult: float | None = Field(default=None, ge=0.0, le=20.0)
-    hit_time_stop_bars: int | None = Field(default=None, ge=0, le=120)
-    hit_adaptive: bool | None = None
-    adaptive: bool | None = None
 
 
 class FilterSetupRequest(BaseModel):
@@ -189,7 +181,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
     @api.get("/setup")
     async def get_setup() -> dict[str, Any]:
         return {"llm": llm_view(), "supervisor": supervisor_view(), "mt5": mt5_view(), "safety": safety_view(), "costs": costs_view(),
-                "hit_run": orch.config.paper.hit_run.model_dump(), "filters": orch.filters_view()}
+                "filters": orch.filters_view()}
 
     @api.put("/setup/filters")
     async def put_filters(req: FilterSetupRequest) -> dict[str, Any]:
@@ -315,18 +307,12 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
     @api.put("/setup/exits")
     async def put_exits(req: ExitSetupRequest) -> dict[str, Any]:
         ex = orch.config.exits.model_copy(update={
-            k: v for k, v in {"be_at_r": req.be_at_r, "trail_start_r": req.trail_start_r, "trail_dist_r": req.trail_dist_r, "adaptive": req.adaptive}.items()
+            k: v for k, v in {"be_at_r": req.be_at_r, "trail_start_r": req.trail_start_r, "trail_dist_r": req.trail_dist_r}.items()
             if v is not None
         })
-        hr = orch.config.paper.hit_run.model_copy(update={
-            k[4:]: v for k, v in req.model_dump().items()
-            if k.startswith("hit_") and v is not None
-        })
         orch.config.exits = ex
-        orch.config.paper = orch.config.paper.model_copy(update={"hit_run": hr})
         save_local_config("exits", ex.model_dump())
-        save_local_config("paper", orch.config.paper.model_dump())
-        return {"exits": ex.model_dump(), "hit_run": hr.model_dump()}
+        return {"exits": ex.model_dump()}
 
     @api.put("/setup/supervisor")
     async def put_supervisor(req: SupervisorSetupRequest) -> dict[str, Any]:

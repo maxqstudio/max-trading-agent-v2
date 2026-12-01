@@ -105,7 +105,40 @@ const phaseLabels: Record<string, string> = {
   saving_results: 'Saving audit results...',
 };
 
+const trainingStages: Record<string, string> = {
+  loading_bars: 'Loading closed bars', replaying: 'Historical replay',
+  building_dl_dataset: 'Building DL dataset', dl_training: 'Training DL',
+  dl_validation: 'DL epoch validation', validating_dl: 'DL model selection',
+  training_ml: 'Training and calibrating ML', validating_ml: 'ML validation',
+  champion_oos: 'Champion OOS evaluation', parameter_search: 'Parameter search',
+  parameter_baseline: 'Parameter baseline evaluation', candidate_oos: 'Candidate OOS evaluation',
+  monte_carlo: 'Monte Carlo stress test', saving_results: 'Saving results', building_audit: 'Building audit report',
+};
+const duration = (seconds: number) => `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
+
+interface TrainingProgress {
+  stage: string;
+  updated_at_ms: number;
+  epoch?: number;
+  epochs?: number;
+  batch?: number;
+  batches?: number;
+  trial?: number;
+  trials?: number;
+  samples?: number;
+}
+
 interface ResearchStatus {
+  training?: {
+    status: string;
+    kind: string;
+    window_bars: number;
+    dry_run: boolean;
+    elapsed_seconds: number;
+    challenger_status?: string | null;
+    message?: string | null;
+    progress?: TrainingProgress;
+  } | null;
   running: boolean;
   phase?: string | null;
   last_job?: {
@@ -137,6 +170,7 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
   const [windowBars, setWindowBars] = useState<number>(20160);
   const [dryRun, setDryRun] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
+  const [pollError, setPollError] = useState('');
   const [uploading, setUploading] = useState<boolean>(false);
   const [showMarkdown, setShowMarkdown] = useState<boolean>(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -145,8 +179,9 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
     try {
       const res = (await api.getResearch()) as ResearchStatus;
       setStatus(res);
+      setPollError('');
     } catch {
-      // ignore transient poll errors
+      setPollError('Cannot refresh training status. Displaying the last received update.');
     }
   };
 
@@ -217,11 +252,15 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
   const coverage = status?.coverage ?? [];
   const totalBars = coverage.reduce((acc, r) => acc + r.bars, 0);
   const running = busy || Boolean(status?.running);
-  const phaseLabel = phaseLabels[status?.phase ?? ''] ?? 'Training & auditing...';
+  const training = status?.training;
+  const progress = training?.progress;
+  const stageLabel = trainingStages[progress?.stage ?? ''] ?? phaseLabels[status?.phase ?? ''] ?? 'Training & auditing...';
+  const phaseLabel = stageLabel;
+  const updateAge = progress ? Math.max(0, Math.floor((Date.now() - progress.updated_at_ms) / 1000)) : null;
   const jobResult = status?.last_job;
   const activeJob = jobResult?.status === 'running' ? jobResult : null;
-  const displayedWindow = activeJob?.window_bars ?? windowBars;
-  const displayedDryRun = activeJob?.dry_run ?? dryRun;
+  const displayedWindow = running ? training?.window_bars ?? activeJob?.window_bars ?? windowBars : windowBars;
+  const displayedDryRun = running ? training?.dry_run ?? activeJob?.dry_run ?? dryRun : dryRun;
   const jobMessage = jobResult?.message ?? (jobResult?.status === 'completed'
     ? 'Training Ground audit complete'
     : null);
@@ -295,6 +334,35 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
             </button>
           </div>
         </div>
+
+        {pollError && <p role="alert" className="text-xs text-[#F59E0B]">{pollError}</p>}
+        {training && (
+          <div role="status" aria-live="polite" className="pt-2 border-t border-[#1F2D45] text-xs space-y-1.5">
+            <div className="flex flex-wrap justify-between gap-2">
+              <b className={training.status === 'failed' ? 'text-[#EF4444]' : 'text-[#06B6D4]'}>
+                {training.kind} · {training.status === 'running' ? stageLabel : training.status.replaceAll('_', ' ').toUpperCase()}
+              </b>
+              <span className="mono text-[#8A9BB5]">Elapsed {duration(training.elapsed_seconds)} · {training.window_bars.toLocaleString()} bars/symbol</span>
+            </div>
+            {training.status === 'running' && progress && (
+              <>
+                <div className="mono text-[#8A9BB5] flex flex-wrap gap-x-4 gap-y-1">
+                  {progress.epoch != null && <span>DL epoch {progress.epoch}/{progress.epochs}</span>}
+                  {progress.batch != null && <span>Batch {progress.batch}/{progress.batches}</span>}
+                  {progress.trial != null && <span>Trial {progress.trial}/{progress.trials}</span>}
+                  {progress.samples != null && <span>{progress.samples.toLocaleString()} ML samples</span>}
+                  {updateAge != null && <span>Last progress update {duration(updateAge)} ago</span>}
+                </div>
+                {progress.batch != null && progress.batches != null && (
+                  <progress aria-label="DL batches completed in current epoch" className="w-full h-1.5 accent-[#06B6D4]"
+                    value={progress.batch - 1} max={progress.batches} />
+                )}
+              </>
+            )}
+            {training.challenger_status && <p className="text-[#8A9BB5]">Candidate: {training.challenger_status}{training.message ? ` — ${training.message}` : ''}</p>}
+            {training.status === 'failed' && <p className="text-[#EF4444]">Training failed. Check the backend log for the error.</p>}
+          </div>
+        )}
 
         {/* Live Data Coverage in SQLite */}
         <div className="pt-2 border-t border-[#1F2D45] space-y-2">

@@ -34,7 +34,7 @@ async def test_experience_cutoff_requires_closed_label_and_preserves_source_weig
             trade = TradeRecord(symbol='XAUUSD', strategy_id='s', regime=MarketRegime.RANGING, side=Side.BUY,
                                 volume=.1, entry_price=2, exit_price=3, sl_price=1, tp_price=3,
                                 open_time=100, close_time=closed, pnl_money=1, pnl_r=1)
-            await hub.record(trade, source=source, book='test', features=[marker] * len(META_FEATURE_NAMES))
+            await hub.record(trade, source=source, book={'BACKTEST':'training_ground','PAPER':'raw_rule_v1','SHADOW':'shadow_raw_rule_v1','LIVE':'mt5_demo_raw_rule_v1'}[source], features=[marker] * len(META_FEATURE_NAMES))
         samples, labels, sample_weights = await hub.training_samples(train_cut=200)
         assert set(samples[:, 0]) == {1, 2, 3, 4}
         assert labels.tolist() == [1, 1, 1, 1]
@@ -136,6 +136,18 @@ def test_backtester_monte_carlo_and_calibrated_ml() -> None:
     assert res["trained"] == 1.0
     prob = ml.predict_win_probability(x_syn[0])
     assert 0.0 <= prob <= 1.0
+
+
+def test_restored_training_ml_features_include_dl_predictions():
+    from types import SimpleNamespace
+    from backend.core.models import DLPrediction
+    cfg=load_trading_config(local_path=None)
+    bars=SimulatedMT5Bridge(symbols=["XAUUSD","EURUSD"],seed=55).generate_bootstrap_bars(count=260)
+    dl=SimpleNamespace(trained=True,predict=lambda _:DLPrediction(prob_up=.95,prob_down=.04,prob_flat=.01))
+    _,trades,(features,_)=CausalBacktester().run(bars,cfg,dl_net=dl,collect_meta_samples=True)
+    assert trades
+    assert np.all(np.isin(features[:,META_FEATURE_NAMES.index("dl_prob_align")],[.95,.04]))
+    assert np.all(features[:,META_FEATURE_NAMES.index("dl_prob_flat")]==.01)
 
 
 def test_deterministic_reflector_and_champion_gate_promote_and_auto_rollback() -> None:

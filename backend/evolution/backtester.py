@@ -13,6 +13,7 @@ from backend.core.models import (
     SymbolSpec,
     TradeRecord,
 )
+from backend.engine.exit_policy import ProfitLock, evaluate, stage_stop
 from backend.engine.filters import TREND_STRATEGIES, htf_bucket
 from backend.evolution.meta_labeler import CalibratedMetaLabeler, effective_ml_cutoff
 from backend.evolution.sequence_net import SequenceConvNet
@@ -67,8 +68,7 @@ class CausalBacktester:
         max_dd_pct = 0.0
         risk_pct = config.risk.risk_per_trade_pct
         max_sp_atr = config.risk.max_spread_atr_ratio
-        be_r = config.ai.rl_exit_be_trigger_r
-        trail_r = config.ai.rl_exit_trail_trigger_r
+        exit_policy = ProfitLock(**config.exits.model_dump())
 
         for symbol, bars in bars_by_symbol.items():
             if len(bars) < 60:
@@ -119,7 +119,9 @@ class CausalBacktester:
 
                 # Mirror live Cost-to-Risk Gate using real symbol commission
                 money_per_px = (spec.tick_value / spec.tick_size) if spec.tick_size > 0 else 0.0
-                comm_px = (spec.commission_per_lot / money_per_px) if money_per_px > 0 else 0.0
+                commission_per_lot = (config.paper.commission_per_lot if config.paper.commission_per_lot is not None
+                                      else spec.commission_per_lot)
+                comm_px = (commission_per_lot / money_per_px) if money_per_px > 0 else 0.0
                 sig_sl_dist = max(abs(best_sig.entry_price - best_sig.sl_price), assess.indicators.atr14 * 0.5, 1e-12)
                 if (spread_price + comm_px) / sig_sl_dist > config.risk.max_cost_to_risk_ratio:
                     i += 1
@@ -183,17 +185,6 @@ class CausalBacktester:
                             exit_bar_idx = j
                             exit_reason = "TP"
                             break
-                        # Dynamic BE / Trailing update at bar close for subsequent bar
-                        close_r = (b.close - entry) / risk_dist
-                        if close_r >= trail_r:
-                            new_sl = b.close - 0.65 * assess.indicators.atr14
-                            if new_sl > cur_sl:
-                                cur_sl = new_sl
-                                if rl_trace[-1] != "TIGHT_TRAIL":
-                                    rl_trace.append("TIGHT_TRAIL")
-                        elif close_r >= be_r and cur_sl < entry:
-                            cur_sl = entry + 0.05 * risk_dist
-                            rl_trace.append("MOVE_BE")
                     else:
                         adv_r = (entry - b.high) / risk_dist
                         fav_r = (entry - b.low) / risk_dist
@@ -209,16 +200,16 @@ class CausalBacktester:
                             exit_bar_idx = j
                             exit_reason = "TP"
                             break
-                        close_r = (entry - (b.close + spread_price)) / risk_dist
-                        if close_r >= trail_r:
-                            new_sl = b.close + spread_price + 0.65 * assess.indicators.atr14
-                            if new_sl < cur_sl:
-                                cur_sl = new_sl
-                                if rl_trace[-1] != "TIGHT_TRAIL":
-                                    rl_trace.append("TIGHT_TRAIL")
-                        elif close_r >= be_r and cur_sl > entry:
-                            cur_sl = entry - 0.05 * risk_dist
-                            rl_trace.append("MOVE_BE")
+                    rule_price=b.close if best_sig.side==Side.BUY else b.close+spread_price
+                    _,cur_sl=evaluate(exit_policy,side=best_sig.side,entry=entry,risk=risk_dist,
+                        price=rule_price,peak_r=mfe_r,sl=cur_sl,spread_px=spread_price,commission_px=comm_px)
+                    peak_price=entry+(mfe_r*risk_dist if best_sig.side==Side.BUY else -mfe_r*risk_dist)
+                    new_stage=stage_stop(side=best_sig.side,entry=entry,stages=best_sig.tp_stages,
+                        peak_price=peak_price,sl=cur_sl,cost_px=spread_price+comm_px)
+                    if new_stage is not None:
+                        cur_sl=new_stage
+                    if cur_sl!=sl and rl_trace[-1]!="RULE_EXIT":
+                        rl_trace.append("RULE_EXIT")
                     exit_price = b.close
                     exit_bar_idx = j
 

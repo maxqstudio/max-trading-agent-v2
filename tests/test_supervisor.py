@@ -221,7 +221,7 @@ def test_shadow_mode_review_logs_without_dispatch(tmp_path: Path) -> None:
     assert orch.recent_decisions[0].tag == "SHADOW ONLY" and "Supervisor APPROVE" in orch.recent_decisions[0].message
 
 
-def test_unvetoed_book_keeps_rejected_setup_and_records_verdict(tmp_path: Path) -> None:
+def test_execution_veto_does_not_mutate_independent_comparison(tmp_path: Path) -> None:
     """The "No Veto" book opens before review; a REJECT stops MT5 and the vetoed books only."""
     orch = _orch(tmp_path, _Fake({"decision": "REJECT", "size_multiplier": 0, "confidence": 0.9, "reason": "chasing"}))
 
@@ -232,7 +232,7 @@ def test_unvetoed_book_keeps_rejected_setup_and_records_verdict(tmp_path: Path) 
             rd = RiskDecision(True, volume=0.40, adjusted_sl=2600.3, adjusted_tp=2607.8, risk_pct_used=0.5)
             assess = SimpleNamespace(regime=MarketRegime.TRENDING_BULL)
             await orch._open_paper_position(
-                "XAUUSD", _signal(), rd, assess, DEFAULT_SPECS["XAUUSD"], 0.63, 0.58, 20.0, books=("raw",), veto="PENDING"
+                "XAUUSD", _signal(), rd, assess, DEFAULT_SPECS["XAUUSD"], 0.63, 0.58, 20.0, books=("full",), veto="PENDING"
             )
             await orch._supervise_then_finalize("ctx", "XAUUSD", _signal(), rd, assess, DEFAULT_SPECS["XAUUSD"], 0.63, 0.58, 0.34, 20.0, 1.0)
         finally:
@@ -240,5 +240,5 @@ def test_unvetoed_book_keeps_rejected_setup_and_records_verdict(tmp_path: Path) 
 
     asyncio.run(go())
     assert not _queued_opens(orch)
-    assert "XAUUSD" not in orch.paper_books["normal"].positions
-    assert orch.paper_books["raw"].positions["XAUUSD"].veto == "REJECT"
+    assert "XAUUSD" not in orch.paper_books["veto"].positions
+    assert orch.paper_books["full"].positions["XAUUSD"].veto == "PENDING"

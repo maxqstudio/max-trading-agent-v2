@@ -264,6 +264,7 @@ class TradeRecord(BaseModel):
     ticket: int = 0
     is_shadow: bool = False
     version_id: str = "v1.0"
+    execution_origin: Literal["UNKNOWN", "PAPER", "SHADOW", "SIMULATOR", "MT5_DEMO", "MT5_REAL", "BACKTEST"] = "UNKNOWN"
     symbol: str
     strategy_id: str
     regime: MarketRegime

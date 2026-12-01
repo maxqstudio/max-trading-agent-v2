@@ -154,8 +154,6 @@ exits:
   be_offset_r: 0.08
   trail_start_r: 1.25
   trail_dist_r: 0.55
-  adaptive: true
-  adaptive_min_samples: 20
 
 filters:
   htf_mode: "auto"
@@ -181,3 +179,6 @@ supervisor:
   daily_budget_usd: 5.0
   max_price_drift_atr: 0.25 # skip if price moved this far against the entry while waiting
   review_in_shadow: true    # review paper trades too, to judge the supervisor before live
+
+paper:
+  commission_per_lot: 1.0  # Estimated MIFX Standard round-trip commission in USD per lot.

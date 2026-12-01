@@ -408,7 +408,7 @@ def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> N
                     trade_id="rpt-1",
                     ticket=101,
                     is_shadow=False,
-                    version_id="PAPER-RAW",
+                    version_id="PAPER-FULL-V2-FULL",
                     symbol="XAUUSD",
                     strategy_id="ema_vwap_pullback",
                     regime=MarketRegime.TRENDING_BULL,
@@ -430,7 +430,7 @@ def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> N
                 )
             )
         )
-        rep = client.get("/api/report?book=RAW&days=7", headers=headers)
+        rep = client.get("/api/report?book=FULL&days=7", headers=headers)
         assert rep.status_code == 200, rep.text
         rb = rep.json()
         assert rb["summary"]["total_trades"] == 1

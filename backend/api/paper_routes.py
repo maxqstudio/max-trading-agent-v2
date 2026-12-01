@@ -1,4 +1,4 @@
-"""Side-by-side comparison of the paper books (Normal vs Hit & Run) and the real MT5 account."""
+"""Incremental AI paper comparison and the real MT5 account."""
 
 from __future__ import annotations
 
@@ -8,11 +8,26 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from backend.core.models import TradeRecord
+from backend.engine.paper_cohorts import paper_category, paper_versions, LEGACY_LLM_VERSION
 from backend.engine.orchestrator import PAPER_BOOKS, PAPER_LABELS, TradingOrchestrator
 
 
 class PaperResetRequest(BaseModel):
     reset_learners: bool = True
+
+
+def journal_mode_label(trade: TradeRecord) -> str:
+    if trade.version_id==LEGACY_LLM_VERSION:
+        return "Archived paper + LLM"
+    name = paper_category(trade.version_id)
+    if name:
+        return PAPER_LABELS[name]
+    if trade.version_id.startswith("PAPER") or trade.execution_origin == "PAPER":
+        return "Archived paper"
+    if trade.is_shadow or trade.execution_origin == "SHADOW":
+        return "Challenger (Raw)" if trade.version_id.endswith("-raw") else "Challenger"
+    return {"MT5_DEMO":"MT5 Demo", "MT5_REAL":"MT5 Real", "SIMULATOR":"Simulator",
+            "BACKTEST":"Backtest"}.get(trade.execution_origin,"Legacy / unverified")
 
 
 def summarize(trades: list[TradeRecord], start_equity: float) -> dict[str, Any]:
@@ -53,15 +68,17 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
         rows = []
         for name, version in PAPER_BOOKS.items():
             book = orch.paper_books[name]
-            trades = await orch.db.list_trades(limit=5000, version_id=version)
+            trades = await orch.db.list_trades(limit=5000, version_ids=paper_versions(name))
             rows.append({
                 "book": name,
                 "label": PAPER_LABELS[name],
                 "equity": book.equity,
                 "open_positions": len(book.positions),
+                "status": book.status,
+                "decisions": book.decisions,
                 **summarize(trades, start),
             })
-        mt5 = await orch.db.list_trades(limit=5000, is_shadow=False, exclude_version_prefix="PAPER")
+        mt5 = await orch.db.list_trades(limit=5000, execution_origins=["MT5_DEMO","MT5_REAL"])
         rows.append({
             "book": "mt5",
             "label": "MT5 (account)",
@@ -92,15 +109,8 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
             "rows": rows,
             "challengers": challengers,
             "ai_cost_today_usd": ai_cost,
-            "note": "Full 2x2 matrix: Normal & Hit & Run trade only setups approved by filters + AI Supervisor; No Veto (Normal) & No Veto (Hit & Run) open every risk-approved setup.",
-            "learning": {
-                "adaptive": orch.config.exits.adaptive,
-                "min_samples": orch.exit_selector.min_samples,
-                "groups": orch.exit_selector.table(),
-            },
-            "veto": orch.veto_scoreboard(),
-            "hitrun_learning": orch.hitrun_learning(),
-            "settings": {"exits": orch.config.exits.model_dump(), "hit_run": orch.config.paper.hit_run.model_dump()},
+            "note": "Two exclusive paper modes: Full Entry and Full Entry + LLM Veto. One visible position per setup; LLM approval routes to the veto mode, rejection/unavailability routes to virtual Full Entry only. Outcomes are not parallel ablation cohorts. Original pipeline: RAW -> RL1 -> ML with DL inputs -> Risk -> final LLM veto -> Entry -> RL2. Training uses the original weighted experience sources and online closed outcomes.",
+            "settings": {"exits": orch.config.exits.model_dump()},
         }
 
     @api.post("/paper/reset")

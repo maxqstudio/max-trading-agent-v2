@@ -155,6 +155,9 @@ class Database:
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        columns = {row["name"] for row in await (await self._conn.execute("PRAGMA table_info(trades)")).fetchall()}
+        if "execution_origin" not in columns:
+            await self._conn.execute("ALTER TABLE trades ADD COLUMN execution_origin TEXT NOT NULL DEFAULT 'UNKNOWN'")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -244,8 +247,8 @@ class Database:
                 trade_id, ticket, is_shadow, version_id, symbol, strategy_id, regime, side,
                 volume, entry_price, exit_price, sl_price, tp_price, open_time, close_time,
                 pnl_money, pnl_r, mae_r, mfe_r, spread_at_entry, slippage_points, commission,
-                ml_confidence, dl_confidence, bandit_weight, exit_reason, rl_exit_trace
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ml_confidence, dl_confidence, bandit_weight, exit_reason, rl_exit_trace, execution_origin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade.trade_id,
@@ -275,6 +278,7 @@ class Database:
                 trade.bandit_weight,
                 trade.exit_reason,
                 trade.rl_exit_trace,
+                trade.execution_origin,
             ),
         )
 
@@ -287,9 +291,17 @@ class Database:
         exclude_version_id: str | None = None,
         exclude_version_prefix: str | None = None,
         max_close_time: int | None = None,
+        execution_origins: list[str] | None = None,
+        version_ids: list[str] | None = None,
     ) -> list[TradeRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        if version_ids:
+            clauses.append("version_id IN ("+",".join("?" for _ in version_ids)+")")
+            params.extend(version_ids)
+        if execution_origins:
+            clauses.append("execution_origin IN ("+",".join("?" for _ in execution_origins)+")")
+            params.extend(execution_origins)
         if max_close_time is not None:
             clauses.append("open_time <= ? AND close_time <= ?")
             params.extend((max_close_time, max_close_time))
@@ -490,6 +502,7 @@ class Database:
         self,
         *,
         sources: list[str] | None = None,
+        books: list[str] | None = None,
         with_features_only: bool = False,
         train_cut: int | None = None,
         limit: int = 5000,
@@ -500,6 +513,9 @@ class Database:
             placeholders = ",".join("?" for _ in sources)
             clauses.append(f"source IN ({placeholders})")
             params.extend(sources)
+        if books:
+            clauses.append("book IN ("+",".join("?" for _ in books)+")")
+            params.extend(books)
         if with_features_only:
             clauses.append("features_json != '[]' AND features_json != ''")
         if train_cut is not None:

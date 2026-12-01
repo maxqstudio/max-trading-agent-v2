@@ -31,8 +31,6 @@ class PendingOrderRecord:
     spread_at_entry: float = 0.0
     dispatched_at_ms: int = 0
     entry_features: list[float] = field(default_factory=list)
-    exit_style: str = ""  # "normal" or "hitrun", decided at entry
-    time_stop_bars: int = 0  # Hit & Run time stop (M1 bars, 0 = off)
     tp_stages: list[float] = field(default_factory=list)  # staged targets before the TP
 
 
@@ -65,8 +63,6 @@ class TrackedPositionMeta:
     last_rl_action: RLExitAction = RLExitAction.HOLD
     rl_trace: list[str] = field(default_factory=lambda: ["HOLD"])
     entry_features: list[float] = field(default_factory=list)
-    exit_style: str = ""  # "" = opened before exit styles were fixed at entry
-    time_stop_bars: int = 0
     tp_stages: list[float] = field(default_factory=list)
     position_id: int = 0
     initial_volume: float = 0.0
@@ -103,7 +99,7 @@ class IdempotentOrderStateMachine:
                 d["side"] = Side(d["side"])
                 d["regime"] = MarketRegime(d["regime"])
                 d["last_rl_action"] = RLExitAction(d.get("last_rl_action", "HOLD"))
-                meta = TrackedPositionMeta(**d)
+                meta = TrackedPositionMeta(**{k:v for k,v in d.items() if k in TrackedPositionMeta.__dataclass_fields__})
             except (KeyError, TypeError, ValueError):
                 continue
             self.active_positions[meta.ticket] = meta
@@ -134,8 +130,6 @@ class IdempotentOrderStateMachine:
         dl_confidence: float = 0.5,
         bandit_weight: float = 0.25,
         spread_at_entry: float = 0.0,
-        exit_style: str = "",
-        time_stop_bars: int = 0,
         tp_stages: list[float] | None = None,
         entry_features: list[float] | None = None,
     ) -> bool:
@@ -163,8 +157,6 @@ class IdempotentOrderStateMachine:
             dl_confidence=dl_confidence,
             bandit_weight=bandit_weight,
             spread_at_entry=spread_at_entry,
-            exit_style=exit_style,
-            time_stop_bars=time_stop_bars,
             tp_stages=list(tp_stages or []),
         )
         self._queue.append(cmd)
@@ -229,8 +221,6 @@ class IdempotentOrderStateMachine:
                     spread_at_entry=rec.spread_at_entry,
                     slippage_points=ack.slippage_points,
                     commission=ack.commission,
-                    exit_style=rec.exit_style,
-                    time_stop_bars=rec.time_stop_bars,
                     tp_stages=list(rec.tp_stages),
                     entry_features=list(rec.entry_features),
                     initial_volume=rec.command.volume,

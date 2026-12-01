@@ -17,21 +17,16 @@ from fastapi import APIRouter
 
 from backend.core.models import TradeRecord
 from backend.engine.orchestrator import (
-    HITRUN_VERSION,
     PAPER_BOOKS,
     PAPER_LABELS,
-    PAPER_VERSION,
-    RAW_HITRUN_VERSION,
-    RAW_VERSION,
     TradingOrchestrator,
 )
+from backend.engine.paper_cohorts import paper_versions
 from backend.evolution.monte_carlo import run_monte_carlo_stress
 
 BOOK_LABELS: dict[str, str] = {
-    "PAPER": "Paper · Normal (AI Supervised)",
-    "HITRUN": "Paper · Hit & Run (AI Supervised)",
-    "RAW": "Paper · No Veto (Normal)",
-    "RAW_HITRUN": "Paper · No Veto (Hit & Run)",
+    "PAPER": PAPER_LABELS["full"],
+    **{name.upper(): PAPER_LABELS[name] for name in PAPER_BOOKS},
     "SHADOW": "Challenger · AI Veto",
     "SHADOW_RAW": "Challenger · Raw",
     "LIVE": "MT5 Account (Demo / Live)",
@@ -304,7 +299,7 @@ def _build_markdown(report: dict[str, Any]) -> str:
 
 async def _fetch_book_trades(orch: TradingOrchestrator, book: str) -> list[TradeRecord]:
     if book == "LIVE":
-        return await orch.db.list_trades(limit=5000, is_shadow=False, exclude_version_prefix="PAPER")
+        return await orch.db.list_trades(limit=5000, execution_origins=["MT5_DEMO","MT5_REAL"])
     if book == "SHADOW":
         all_sh = await orch.db.list_trades(limit=5000, is_shadow=True)
         return [t for t in all_sh if not t.version_id.endswith("-raw")]
@@ -313,17 +308,11 @@ async def _fetch_book_trades(orch: TradingOrchestrator, book: str) -> list[Trade
         return [t for t in all_sh if t.version_id.endswith("-raw")]
     if book == "ALL_PAPER":
         out: list[TradeRecord] = []
-        for ver in PAPER_BOOKS.values():
-            out.extend(await orch.db.list_trades(limit=5000, version_id=ver))
+        for name in PAPER_BOOKS:
+            out.extend(await orch.db.list_trades(limit=5000, version_ids=paper_versions(name)))
         return out
-    ver_map = {
-        "PAPER": PAPER_VERSION,
-        "HITRUN": HITRUN_VERSION,
-        "RAW": RAW_VERSION,
-        "RAW_HITRUN": RAW_HITRUN_VERSION,
-    }
-    ver = ver_map.get(book, PAPER_VERSION)
-    return await orch.db.list_trades(limit=5000, version_id=ver)
+    name = "full" if book in ("PAPER","FULL") else book.lower()
+    return await orch.db.list_trades(limit=5000, version_ids=paper_versions(name if name in PAPER_BOOKS else "full"))
 
 
 def register_report_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
@@ -346,10 +335,7 @@ def register_report_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
         # Compact leaderboard across all books for instant switching
         leaderboard: list[dict[str, Any]] = []
         for b_key, b_label in (
-            ("PAPER", PAPER_LABELS["normal"]),
-            ("HITRUN", PAPER_LABELS["hitrun"]),
-            ("RAW", PAPER_LABELS["raw"]),
-            ("RAW_HITRUN", PAPER_LABELS["raw_hitrun"]),
+            *((name.upper(),PAPER_LABELS[name]) for name in PAPER_BOOKS),
             ("SHADOW", "Challenger (AI Veto)"),
             ("SHADOW_RAW", "Challenger (Raw)"),
             ("LIVE", "MT5 Account"),
