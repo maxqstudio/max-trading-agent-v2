@@ -116,6 +116,10 @@ export const api = {
   saveCosts: (body: Record<string, unknown>) => req<any>('/api/setup/costs', { method: 'PUT', body: JSON.stringify(body) }),
   saveFilters: (body: Record<string, unknown>) => req<any>('/api/setup/filters', { method: 'PUT', body: JSON.stringify(body) }),
   saveExits: (body: Record<string, unknown>) => req<any>('/api/setup/exits', { method: 'PUT', body: JSON.stringify(body) }),
+  saveStrategies: (body: Record<string, unknown>) => req<any>('/api/setup/strategies', { method: 'PUT', body: JSON.stringify(body) }),
+  saveShields: (body: Record<string, unknown>) => req<any>('/api/setup/shields', { method: 'PUT', body: JSON.stringify(body) }),
+  saveCalibration: (body: Record<string, unknown>) => req<any>('/api/setup/calibration', { method: 'PUT', body: JSON.stringify(body) }),
+  saveInstruments: (body: Record<string, unknown>) => req<any>('/api/setup/instruments', { method: 'PUT', body: JSON.stringify(body) }),
   saveLlmSetup: (body: Record<string, unknown>) => req<any>('/api/setup/llm', { method: 'PUT', body: JSON.stringify(body) }),
   listModels: (provider: string, api_key = '', base_url = '') =>
     req<any>('/api/setup/llm/models', { method: 'POST', body: JSON.stringify({ provider, api_key, base_url }) }),

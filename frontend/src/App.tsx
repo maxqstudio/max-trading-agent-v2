@@ -24,6 +24,7 @@ import { ReportView } from './components/ReportView';
 import { ResearchView } from './components/ResearchView';
 import { RiskConfigView } from './components/RiskConfigView';
 import { SetupView } from './components/SetupView';
+import { StrategiesFiltersView } from './components/StrategiesFiltersView';
 import type { DecisionEvent } from './types/trading';
 import { BullishLogo } from './components/BullishLogo';
 import { human, humanText } from './labels';
@@ -31,7 +32,7 @@ import { human, humanText } from './labels';
 type TabId = 'cockpit' | 'ai' | 'analytics' | 'settings';
 type AiSubTab = 'brain' | 'lab';
 type AnalyticsSubTab = 'report' | 'journal';
-type SettingsSubTab = 'risk' | 'setup';
+type SettingsSubTab = 'risk_exits' | 'strategies_filters' | 'ai_llm' | 'broker_paper';
 
 function SubTabBar<T extends string>({
   items,
@@ -74,7 +75,7 @@ export default function App() {
   const [tab, setTab] = useState<TabId>('cockpit');
   const [aiSub, setAiSub] = useState<AiSubTab>('brain');
   const [analyticsSub, setAnalyticsSub] = useState<AnalyticsSubTab>('report');
-  const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('risk');
+  const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('risk_exits');
   const [selectedSym, setSelectedSym] = useState('XAUUSD');
   const [logFilter, setLogFilter] = useState<'ALL' | 'EXEC' | 'BLOCK' | 'AI'>('ALL');
   const [killOpen, setKillOpen] = useState(false);
@@ -575,17 +576,18 @@ export default function App() {
             <div className="space-y-3">
               <SubTabBar
                 items={[
-                  { id: 'risk', label: 'Risk, Shields & MT5' },
-                  { id: 'setup', label: 'Setup (Costs, Filters, AI)' },
+                  { id: 'risk_exits', label: 'Risk & Exits' },
+                  { id: 'strategies_filters', label: 'Strategies & Filters' },
+                  { id: 'ai_llm', label: 'AI & Calibration' },
+                  { id: 'broker_paper', label: 'Broker & Paper' },
                 ]}
                 active={settingsSub}
                 onSelect={setSettingsSub}
               />
-              {settingsSub === 'risk' ? (
-                <RiskConfigView onToast={showToast} />
-              ) : (
-                <SetupView onToast={showToast} />
-              )}
+              {settingsSub === 'risk_exits' && <RiskConfigView onToast={showToast} />}
+              {settingsSub === 'strategies_filters' && <StrategiesFiltersView onToast={showToast} />}
+              {settingsSub === 'ai_llm' && <SetupView section="ai" onToast={showToast} />}
+              {settingsSub === 'broker_paper' && <SetupView section="broker" onToast={showToast} />}
             </div>
           )}
         </main>

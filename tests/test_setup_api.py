@@ -286,3 +286,60 @@ def test_paper_capital_preserves_pnl_and_persists_without_resetting_learning(cli
     o.paper_books['full'].reviewing.add('XAUUSD')
     assert c.put('/api/setup/paper',json={'start_equity':200}).status_code==409
     assert o.config.paper.start_equity==100
+
+
+def test_full_settings_ui_endpoints(client):
+    c, _, orch = client
+    c.portal.call(orch.db.connect)
+
+    # 1. Extended exits (Profit Lock + max_hold_min + RL Exit)
+    r_ex = c.put(
+        "/api/setup/exits",
+        json={
+            "be_at_r": 1.25,
+            "be_offset_r": 0.10,
+            "trail_start_r": 1.65,
+            "trail_dist_r": 0.75,
+            "max_hold_min": 180,
+            "rl_exit_enabled": False,
+        },
+    )
+    assert r_ex.status_code == 200, r_ex.text
+    assert orch.config.exits.be_at_r == 1.25
+    assert orch.config.paper.max_hold_min == 180
+    assert orch.config.ai.rl_exit_enabled is False
+
+    # 2. Strategies toggle + SL/TP ATR mult
+    r_st = c.put(
+        "/api/setup/strategies",
+        json={"strategies": {"tick_imbalance": {"enabled": False, "sl_atr_mult": 1.5}}},
+    )
+    assert r_st.status_code == 200, r_st.text
+    assert orch.config.strategies["tick_imbalance"]["enabled"] is False
+    assert orch.config.strategies["tick_imbalance"]["sl_atr_mult"] == 1.5
+    assert c.put("/api/setup/strategies", json={"strategies": {"nonexistent": {"enabled": False}}}).status_code == 400
+
+    # 3. Shields
+    r_sh = c.put(
+        "/api/setup/shields",
+        json={"rollover_blackout_enabled": False, "shock_cooldown_minutes": 20, "friday_flatten_utc": "20:30"},
+    )
+    assert r_sh.status_code == 200, r_sh.text
+    assert orch.shields.config.rollover_blackout_enabled is False
+    assert orch.shields.config.shock_cooldown_minutes == 20
+
+    # 4. Calibration & ML gates
+    r_cal = c.put(
+        "/api/setup/calibration",
+        json={"ml_min_probability": 0.58, "train_window_bars": 40320, "oos_min_profit_factor": 1.15},
+    )
+    assert r_cal.status_code == 200, r_cal.text
+    assert orch.config.ai.ml_min_probability == 0.58
+    assert orch.config.evolution.train_window_bars == 40320
+
+    # 5. Instruments
+    r_inst = c.put("/api/setup/instruments", json={"entry_symbols": ["XAUUSD"], "order_ttl_ms": 2000})
+    assert r_inst.status_code == 200, r_inst.text
+    assert orch.config.instruments.entry_symbols == ["XAUUSD"]
+    assert orch.config.instruments.order_ttl_ms == 2000
+    assert c.put("/api/setup/instruments", json={"entry_symbols": ["FAKEUSD"]}).status_code == 400
