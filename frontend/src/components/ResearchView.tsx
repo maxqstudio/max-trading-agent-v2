@@ -8,9 +8,11 @@ import {
   FlaskConical,
   Play,
   RefreshCw,
+  RotateCcw,
   Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { EquityCurveCanvas } from './EquityCurveCanvas';
 import { human } from '../labels';
 
 interface Props {
@@ -169,6 +171,7 @@ const fmtPct = (v: number | null | undefined, d = 1) =>
 
 export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
   const [status, setStatus] = useState<ResearchStatus | null>(null);
+  const [evo, setEvo] = useState<any>(null);
   const [windowBars, setWindowBars] = useState<number>(20160);
   const [dryRun, setDryRun] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
@@ -179,11 +182,15 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
 
   const load = async () => {
     try {
-      const res = (await api.getResearch()) as ResearchStatus;
+      const [res, evoRes] = await Promise.all([
+        api.getResearch() as Promise<ResearchStatus>,
+        api.getEvolution().catch(() => null),
+      ]);
       setStatus(res);
+      if (evoRes) setEvo(evoRes);
       setPollError('');
     } catch {
-      setPollError('Cannot refresh training status. Displaying the last received update.');
+      setPollError('Cannot refresh calibration status. Displaying the last received update.');
     }
   };
 
@@ -277,11 +284,11 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
           <div className="space-y-0.5">
             <div className="flex items-center gap-2">
               <FlaskConical className="w-4 h-4 text-[#06B6D4]" />
-              <h2 className="text-sm font-bold">Training Ground — Backtest Pre-Training &amp; Scientist OOS Audit</h2>
+              <h2 className="text-sm font-bold">Calibration &amp; Training Lab — Daily ML + DL Auto-Calibration</h2>
             </div>
             <p className="text-xs text-[#8A9BB5]">
-              Replay closed M1 bars and train with weighted Backtest, Paper, Shadow, and MT5 experiences.
-              Candidates that pass OOS and Monte Carlo advance to Shadow Arena for live validation before approval.
+              Strategy parameters stay frozen to prevent overfitting. Replay closed M1 bars and weighted Paper / MT5 outcomes;
+              DL &amp; ML models that pass the OOS loss / Brier gate activate automatically with 1-click snapshot rollback.
             </p>
           </div>
 
@@ -299,7 +306,7 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
               <option value={40320}>40,320 bars (28d)</option>
             </select>
 
-            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md cockpit-sub text-xs cursor-pointer" title="Run the audit without staging a Challenger">
+            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md cockpit-sub text-xs cursor-pointer" title="Run the audit without updating active models">
               <input
                 type="checkbox"
                 checked={displayedDryRun}
@@ -334,7 +341,7 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
               className="px-3 py-1.5 rounded-md bg-[#3B82F6] hover:bg-[#2563EB] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {running ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-              <span>{running ? phaseLabel : 'Run Training & OOS Audit'}</span>
+              <span>{running ? phaseLabel : 'Calibrate & Audit'}</span>
             </button>
           </div>
         </div>
@@ -363,7 +370,7 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
                 )}
               </>
             )}
-            {training.challenger_status && <p className="text-[#8A9BB5]">Candidate: {training.challenger_status}{training.message ? ` — ${training.message}` : ''}</p>}
+            {training.challenger_status && <p className="text-[#8A9BB5]">Outcome: {training.challenger_status}{training.message ? ` — ${training.message}` : ''}</p>}
             {training.status === 'failed' && <p className="text-[#EF4444]">Training failed. Check the backend log for the error.</p>}
           </div>
         )}
@@ -454,6 +461,50 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
         <p role="status" className="px-3 text-xs text-[#C4D2E8]">{jobMessage}</p>
       )}
 
+      {/* Equity Curve & Model Version Snapshots / Rollback */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
+        <div className="xl:col-span-7 cockpit-card rounded-lg p-3.5">
+          <EquityCurveCanvas
+            points={evo?.equity_curve || []}
+            championVersion={evo?.active_snapshot?.version_id || 'v2.2'}
+          />
+        </div>
+        <div className="xl:col-span-5 cockpit-card rounded-lg p-3.5 space-y-2.5">
+          <h3 className="text-xs font-bold uppercase tracking-wider">Model Version Snapshots &amp; Instant Rollback</h3>
+          <div className="space-y-2 max-h-56 overflow-y-auto">
+            {(evo?.snapshots || []).length === 0 ? (
+              <div className="p-3 rounded cockpit-sub text-xs text-[#8A9BB5]">Loading active model version...</div>
+            ) : (
+              (evo?.snapshots || []).map((s: any) => (
+                <div key={s.version_id} className="p-2.5 rounded cockpit-sub flex items-center justify-between gap-2 text-xs">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="mono font-bold">{s.version_id}</span>
+                      <span className={`px-1.5 py-0.5 rounded font-bold ${s.status === 'ACTIVE' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#3B82F6]/15 text-[#3B82F6]'}`}>
+                        {human(s.status)}
+                      </span>
+                    </div>
+                    <div className="text-[#8A9BB5] mt-0.5">{s.note}</div>
+                  </div>
+                  {s.status !== 'ACTIVE' && (
+                    <button
+                      onClick={async () => {
+                        await api.rollbackChampion(s.version_id);
+                        onToast(`Rolled back instantly to ${s.version_id}`);
+                        await load();
+                      }}
+                      className="px-2 py-1 rounded cockpit-card font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Rollback
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* Audit Results */}
       {!audit ? (
         <div className="cockpit-card rounded-lg p-8 text-center space-y-2">
@@ -522,7 +573,7 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
               </div>
             )}
             <p className="text-[11px] text-[#8A9BB5] mt-2">
-              Model selection and the Champion Gate use separate holdouts.
+              DL &amp; ML model selection and the unseen OOS backtest use separate chronological holdouts.
             </p>
           </div>
 
