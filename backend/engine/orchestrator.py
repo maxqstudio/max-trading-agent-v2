@@ -59,6 +59,7 @@ from backend.features import ichimoku
 from backend.features.daylevels import prev_day_range
 from backend.features.structure import structure_context
 from backend.features.regime import classify_regime
+from backend.features.timeframe import htf_group_bars, normalize_timeframe, resample_m1_bars
 from backend.risk.manager import DEFAULT_SPECS, PortfolioRiskManager
 from backend.risk.shields import MarketShields
 from backend.storage.database import Database
@@ -105,7 +106,7 @@ VETOED_BOOKS = ("full",)
 RAW_BOOKS = ("full",)
 VETO_KEYS = ("APPROVE", "REDUCE", "REJECT", "NONE")
 PAPER_START_EQUITY = 10000.0
-BAR_BUFFER = 3000  # M1 bars kept per symbol: about 50 hours (H1 direction, M15 Ichimoku, yesterday's range)
+BAR_BUFFER = 10000  # M1 bars kept per symbol (~7 days: enough for M15/H1/H4 HTF + Ichimoku + prev_day)
 SIGNAL_BARS = 600  # what the strategies, regime and models look at
 
 
@@ -258,6 +259,7 @@ class TradingOrchestrator:
         self._brief_refreshing: bool = False
         self._bg_tasks: set[asyncio.Task] = set()
         self._last_eq_record_ms: int = 0
+        self._last_eval_tf_ts: dict[str, int] = {}
 
     async def initialize_from_storage(self) -> None:
         """Crash recovery & state restoration on startup."""
@@ -382,7 +384,11 @@ class TradingOrchestrator:
             await self._save_governor()
 
     def apply_active_config(self, cfg: TradingConfig) -> None:
+        old_tf = normalize_timeframe(self.config.instruments.primary_timeframe)
+        new_tf = normalize_timeframe(cfg.instruments.primary_timeframe)
         self.config = cfg
+        if old_tf != new_tf:
+            self._last_eval_tf_ts.clear()
         self.supervisor.settings = _supervisor_settings(cfg)
         self.risk.config = cfg.risk
         self.shields.config = cfg.shields
@@ -762,21 +768,24 @@ class TradingOrchestrator:
         t0 = time.perf_counter()
         sym = bar.symbol
         self.scans_count += 1
-        all_bars = list(self.bars.get(sym, ()))
-        bar_list = all_bars[-SIGNAL_BARS:]
+        all_m1 = list(self.bars.get(sym, ()))
+        tf = normalize_timeframe(self.config.instruments.primary_timeframe)
+        tf_bars = resample_m1_bars(all_m1, tf) if tf != "M1" else all_m1
+        bar_list = tf_bars[-SIGNAL_BARS:]
         if len(bar_list) < 40:
             return
 
+        eval_bar = bar_list[-1]
         assess = classify_regime(bar_list)
         if assess is None:
             return
         self.regimes[sym] = assess.regime
         spec = self.specs.get(sym, DEFAULT_SPECS["XAUUSD"])
 
-        # Shock bar detection
+        # Shock bar detection uses the M1 close bar for immediate spike protection
         self.shields.record_bar_for_shock(sym, bar, assess.indicators.atr14, now_sec)
 
-        # Pillar 1 (DL): 1D-CNN Sequence prediction
+        # Pillar 1 (DL): 1D-CNN Sequence prediction on active timeframe
         seq = build_sequence_tensor(bar_list, seq_len=self.config.ai.dl_seq_len, point=spec.point)
         dl_pred = self.dl_net.predict(seq)
         self.dl_preds[sym] = dl_pred
@@ -799,11 +808,16 @@ class TradingOrchestrator:
             self.active_thought = f"{sym} shielded ({verdict.reason_code}): {verdict.detail}"
             return
 
-        # Market facts from the full buffer: M15/H1 direction, M15 Ichimoku, yesterday's range
-        htf = (htf_bias(all_bars, 15), htf_bias(all_bars, 60))
-        ichi_m15 = ichimoku.htf_score(all_bars, 15)  # M15 Ichimoku checklist, needs ~26 h of M1 bars
+        # Higher-timeframe context & Ichimoku scaled to active timeframe
+        m15_g, h1_g = htf_group_bars(tf)
+        htf = (htf_bias(tf_bars, m15_g), htf_bias(tf_bars, h1_g))
+        ichi_m15 = ichimoku.htf_score(tf_bars, m15_g)
         self.ichi_scores[sym] = ichi_m15
-        prev_day = prev_day_range(all_bars)
+        if tf != "M1" and eval_bar.timestamp == self._last_eval_tf_ts.get(sym):
+            return
+        self._last_eval_tf_ts[sym] = eval_bar.timestamp
+
+        prev_day = prev_day_range(all_m1)
         mkt = {"prev_day": prev_day, "htf_m15": htf[0], "htf_h1": htf[1]}
 
         signals = self.suite.scan_all(sym, bar_list, assess.indicators, assess.regime, context=mkt)
@@ -816,7 +830,7 @@ class TradingOrchestrator:
             dl_dir = int(max(dl_pred.prob_up, dl_pred.prob_down) * 45)
             self.readiness[sym] = max(18, min(79, adx_score + dl_dir // 2))
             self.active_thought = (
-                f"{sym} [{assess.regime.value}] hunting M1 setups — ADX {assess.indicators.adx14:.1f} • "
+                f"{sym} [{tf} · {assess.regime.value}] hunting {tf} setups — ADX {assess.indicators.adx14:.1f} • "
                 f"DL Up {dl_pred.prob_up:.0%}/Dn {dl_pred.prob_down:.0%} • Readiness {self.readiness[sym]}%"
             )
             return
@@ -825,12 +839,12 @@ class TradingOrchestrator:
             dl=dl_pred, spread_pts=spread_pts, htf=htf, ichi=ichi_m15, previous_day=prev_day)
         if self.config.app.trading_mode == TradingMode.SHADOW_ONLY:
             tracking = sum(sym in b.positions for b in self.paper_books.values())
-            self.active_thought = f"{sym}: paper comparison evaluated; {tracking} portfolios tracking positions"
+            self.active_thought = f"{sym} [{tf}]: paper comparison evaluated; {tracking} portfolios tracking positions"
             return
 
-        self._track_governor_shadows(signals, bar.timestamp, spread_pts, spec)
+        self._track_governor_shadows(signals, eval_bar.timestamp, spread_pts, spec)
         entry = evaluate_full_entry(self,sym,signals,bar_list,assess,spec,dl_pred,spread_pts,htf,ichi_m15,prev_day,explore=False)
-        frame=await self.start_signal_diagnostic(sym,bar.timestamp,entry,"BROKER")
+        frame=await self.start_signal_diagnostic(sym,eval_bar.timestamp,entry,"BROKER")
         best_sig,feat_vec,ml_prob,b_weight=entry["signal"],entry["features"],entry["probability"],entry["weight"]
         if best_sig is None:
             if entry.get("governor_block"):
@@ -1614,9 +1628,12 @@ class TradingOrchestrator:
         """Build compact multi-symbol market digest for periodic AI Supervisor Desk Brief."""
         import json
 
+        tf = normalize_timeframe(self.config.instruments.primary_timeframe)
+        m15_g, h1_g = htf_group_bars(tf)
         rows = []
         for sym in self.config.instruments.symbols:
-            bars = list(self.bars.get(sym, ()))
+            raw_bars = list(self.bars.get(sym, ()))
+            bars = resample_m1_bars(raw_bars, tf) if tf != "M1" else raw_bars
             tk = self.ticks.get(sym)
             spec = self.specs.get(sym, DEFAULT_SPECS["XAUUSD"])
             if len(bars) < 40:
@@ -1624,9 +1641,9 @@ class TradingOrchestrator:
             assess = classify_regime(bars[-SIGNAL_BARS:])
             if assess is None:
                 continue
-            m15_b = htf_bias(bars, 15)
-            h1_b = htf_bias(bars, 60)
-            ichi_s = ichimoku.htf_score(bars, 15)
+            m15_b = htf_bias(bars, m15_g)
+            h1_b = htf_bias(bars, h1_g)
+            ichi_s = ichimoku.htf_score(bars, m15_g)
             sp_pts = tk.spread_points if tk else bars[-1].spread_points
             sp_atr = round((sp_pts * spec.point) / max(assess.indicators.atr14, 1e-9), 3)
             rows.append({
@@ -2441,13 +2458,15 @@ class TradingOrchestrator:
     def get_live_state_snapshot(self) -> dict[str, Any]:
         now_ms = utc_now_ms()
         stale_sec = round((now_ms - self.last_bridge_sync_ms) / 1000.0, 1) if self.last_bridge_sync_ms else 999.0
+        tf = normalize_timeframe(self.config.instruments.primary_timeframe)
         radar = []
         for sym in self.config.instruments.symbols:
             if self.config.instruments.entry_symbols is not None and sym not in self.config.instruments.entry_symbols:
                 continue
             tk = self.ticks.get(sym)
             spec = self.specs.get(sym, DEFAULT_SPECS["XAUUSD"])
-            b_list = list(self.bars.get(sym, ()))
+            raw_list = list(self.bars.get(sym, ()))
+            b_list = (resample_m1_bars(raw_list, tf) if tf != "M1" else raw_list) or raw_list
             last_bars = [b.model_dump() for b in b_list[-110:]]
             atr_approx = max((b_list[-1].high - b_list[-1].low), spec.point * 25) if b_list else spec.point * 50
             sp_atr_pct = round(((tk.spread_points * spec.point) / atr_approx) * 100.0, 1) if tk else 0.0
@@ -2473,6 +2492,7 @@ class TradingOrchestrator:
         return {
             "server_time_ms": now_ms,
             "trading_mode": self.config.app.trading_mode.value,
+            "primary_timeframe": tf,
             "champion_version": self.gate.active_snapshot.version_id,
             "auto_promote": False,
             "paused": self.risk.paused,

@@ -75,6 +75,7 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
     setInst({
       symbols: allSyms,
       entry_symbols: entrySyms,
+      primary_timeframe: s.instruments?.primary_timeframe ?? 'M1',
       order_ttl_ms: s.instruments?.order_ttl_ms ?? 1500,
     });
   };
@@ -194,10 +195,11 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
     try {
       const r = await api.saveInstruments({
         entry_symbols: inst.entry_symbols,
+        primary_timeframe: inst.primary_timeframe,
         order_ttl_ms: Number(inst.order_ttl_ms),
       });
       setSetup({ ...setup, mt5: r.mt5 ?? setup.mt5, instruments: r.instruments });
-      onToast('Active symbols & order TTL saved');
+      onToast(`Markets & timeframe (${r.instruments?.primary_timeframe || inst.primary_timeframe}) saved`);
     } catch (e) {
       onToast(`Could not save instruments: ${(e as Error).message}`);
     } finally {
@@ -251,7 +253,7 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-              <div className="sm:col-span-8 space-y-1.5">
+              <div className="sm:col-span-6 space-y-1.5">
                 <span className="text-[#8A9BB5] block">Active Entry Symbols</span>
                 <div className="flex flex-wrap gap-2">
                   {(inst.symbols as string[]).map((sym) => {
@@ -270,7 +272,21 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
                   })}
                 </div>
               </div>
-              <div className="sm:col-span-4">
+              <div className="sm:col-span-3">
+                <label className="space-y-1 block">
+                  <span className="text-[#8A9BB5] block truncate">Primary Timeframe</span>
+                  <select
+                    value={inst.primary_timeframe}
+                    onChange={(e) => setInst({ ...inst, primary_timeframe: e.target.value })}
+                    className={inputCls}
+                  >
+                    <option value="M15">M15 (Best XAUUSD)</option>
+                    <option value="M5">M5 (Balanced)</option>
+                    <option value="M1">M1 (Scalp)</option>
+                  </select>
+                </label>
+              </div>
+              <div className="sm:col-span-3">
                 <Num label="Order TTL (ms)" value={inst.order_ttl_ms} step={100} onChange={(v) => setInst({ ...inst, order_ttl_ms: v })} />
               </div>
             </div>

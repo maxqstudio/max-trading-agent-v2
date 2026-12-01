@@ -15,6 +15,7 @@ from backend.evolution.meta_labeler import CalibratedMetaLabeler
 from backend.evolution.monte_carlo import run_monte_carlo_stress
 from backend.evolution.sequence_net import SequenceConvNet
 from backend.features.dataset import build_dl_training_dataset
+from backend.features.timeframe import infer_bar_minutes, timeframe_profile
 from backend.risk.manager import DEFAULT_SPECS
 
 TUNABLE_SPACE: dict[str, tuple[float, float]] = {
@@ -97,8 +98,16 @@ class PurgedWalkForwardOptimizer:
         self.rng = np.random.default_rng(seed)
         self.backtester = CausalBacktester()
 
+    @staticmethod
+    def _bar_step_sec(bars_by_symbol: dict[str, list[Bar]]) -> int:
+        for bars in bars_by_symbol.values():
+            if len(bars) >= 2:
+                return infer_bar_minutes(bars) * 60
+        return 60
+
     def train_cutoff(self, bars_by_symbol: dict[str, list[Bar]], train_ratio: float = 0.65) -> int:
-        return min(bars[int(len(bars) * train_ratio) - 1].timestamp + 60
+        bar_sec = self._bar_step_sec(bars_by_symbol)
+        return min(bars[int(len(bars) * train_ratio) - 1].timestamp + bar_sec
                    for bars in bars_by_symbol.values() if len(bars) >= 120)
 
     def _split_bars_purged(
@@ -109,11 +118,12 @@ class PurgedWalkForwardOptimizer:
     ) -> tuple[dict[str, list[Bar]], dict[str, list[Bar]]]:
         train_map: dict[str, list[Bar]] = {}
         oos_map: dict[str, list[Bar]] = {}
+        bar_sec = self._bar_step_sec(bars_by_symbol)
         cutoff = self.train_cutoff(bars_by_symbol, train_ratio)
         for sym, bars in bars_by_symbol.items():
             if len(bars) < 120:
                 continue
-            end_train = bisect_right(bars, cutoff - 60, key=lambda bar: bar.timestamp)
+            end_train = bisect_right(bars, cutoff - bar_sec, key=lambda bar: bar.timestamp)
             start_oos = bisect_right(bars, cutoff, key=lambda bar: bar.timestamp) + embargo_bars
             train_map[sym] = bars[:end_train]
             if start_oos + 2 < len(bars):
@@ -126,10 +136,11 @@ class PurgedWalkForwardOptimizer:
     ) -> tuple[dict[str, list[Bar]], dict[str, list[Bar]]]:
         if not oos_bars:
             return {}, {}
+        bar_sec = self._bar_step_sec(oos_bars)
         boundary = min(bars[(48 + len(bars)) // 2].timestamp for bars in oos_bars.values())
         validation, gate = {}, {}
         for sym, bars in oos_bars.items():
-            end = bisect_right(bars, boundary - 60, key=lambda bar: bar.timestamp)
+            end = bisect_right(bars, boundary - bar_sec, key=lambda bar: bar.timestamp)
             start = bisect_right(bars, boundary, key=lambda bar: bar.timestamp)
             if end > 50:
                 validation[sym] = bars[:end]
@@ -145,11 +156,14 @@ class PurgedWalkForwardOptimizer:
         """Slice validation bars strictly after the Champion's previous train cutoff to avoid overlap bias."""
         if champion_trained_until_ts <= 0:
             return validation_bars, False
+        bar_min = infer_bar_minutes(next(iter(validation_bars.values()), []))
+        tf_name = "M15" if bar_min >= 15 else ("M5" if bar_min >= 5 else "M1")
+        min_unseen = timeframe_profile(tf_name)["min_unseen_val_bars"]
         sliced: dict[str, list[Bar]] = {}
         for sym, bars in validation_bars.items():
             idx = bisect_right(bars, champion_trained_until_ts, key=lambda bar: bar.timestamp)
             unseen_count = len(bars) - idx
-            if unseen_count >= 60:
+            if unseen_count >= min_unseen:
                 # Keep 48-bar indicator context prefix before the first strictly unseen bar.
                 sliced[sym] = bars[max(0, idx - 48):]
         if sliced:
@@ -237,10 +251,13 @@ class PurgedWalkForwardOptimizer:
 
         # 2. ML Meta-Labeler: trained on multi-day setups sorted chronologically with exponential
         #    time-decay weights, adopted only if OOS Brier beats champion by ``ml_min_oos_gain``.
+        prof = timeframe_profile(champion_config.instruments.primary_timeframe)
         mx, my, ml_sw = ml_samples
         new_ml = CalibratedMetaLabeler()
         report("training_ml", samples=len(mx))
-        ml_summary = new_ml.fit_purged_walk_forward(mx, my, sample_weight=ml_sw)
+        ml_summary = new_ml.fit_purged_walk_forward(
+            mx, my, sample_weight=ml_sw, min_samples=prof["min_train_setups"]
+        )
         ml_summary["eligible_samples"] = len(mx)
         report("validating_ml")
         _, _, (ox, oy) = self.backtester.run(
@@ -252,7 +269,9 @@ class PurgedWalkForwardOptimizer:
             collect_meta_samples=True,
         )
         ml_labeler, ml_decision = _pick_ml(
-            champion_ml, new_ml, ox, oy, min_oos_gain=champion_config.evolution.ml_min_oos_gain
+            champion_ml, new_ml, ox, oy,
+            min_oos_gain=champion_config.evolution.ml_min_oos_gain,
+            min_oos_setups=prof["min_oos_setups"],
         )
         ml_decision["strict_unseen_validation"] = strict_unseen
 
@@ -339,6 +358,12 @@ def _pick_dl(
     }
 
 
+def _score_ml_model(model: Any, ox: np.ndarray, oy: np.ndarray, min_oos_setups: int) -> float | None:
+    if isinstance(model, CalibratedMetaLabeler):
+        return model.score(ox, oy, min_samples=min_oos_setups)
+    return model.score(ox, oy)
+
+
 def _pick_ml(
     champion: CalibratedMetaLabeler | None,
     new: CalibratedMetaLabeler,
@@ -346,19 +371,20 @@ def _pick_ml(
     oy: np.ndarray,
     *,
     min_oos_gain: float = 0.005,
+    min_oos_setups: int = 10,
 ) -> tuple[CalibratedMetaLabeler, dict]:
     has_champ = champion is not None and champion.trained
     if not new.trained:
         return (champion if has_champ else new), {"adopted": False, "reason": "training skipped (too few setups)"}
     if not has_champ:
-        n = new.score(ox, oy)
+        n = _score_ml_model(new, ox, oy, min_oos_setups)
         if n is not None and n >= 0.25:
             return (champion if champion is not None else CalibratedMetaLabeler()), {
                 "adopted": False,
                 "reason": f"first model rejected (OOS Brier {n:.4f} >= 0.2500)",
             }
         return new, {"adopted": True, "reason": f"first model (OOS Brier {n:.4f})" if n is not None else "first model"}
-    c, n = champion.score(ox, oy), new.score(ox, oy)
+    c, n = _score_ml_model(champion, ox, oy, min_oos_setups), _score_ml_model(new, ox, oy, min_oos_setups)
     if c is None or n is None:
         return champion, {
             "adopted": False,
@@ -381,11 +407,12 @@ def evaluate_calibration_safety(
     *,
     champion_trained: bool,
     max_dd_cap: float = 3.0,
+    min_eval_trades: int = 10,
 ) -> tuple[bool, str]:
     """Unseen OOS non-regression + Monte Carlo ruin guard before auto-activating calibrated models."""
     if challenger_oos.mc_ruin_prob > 0.05:
         return False, f"Blocked by OOS Monte Carlo ruin risk ({challenger_oos.mc_ruin_prob:.1%} > 5.0%)"
-    if challenger_oos.total_trades >= 10 and champion_oos.total_trades >= 10:
+    if challenger_oos.total_trades >= min_eval_trades and champion_oos.total_trades >= min_eval_trades:
         if challenger_oos.profit_factor < champion_oos.profit_factor - 0.05:
             return (
                 False,

@@ -29,7 +29,7 @@ class InstrumentsConfig(BaseModel):
     entry_symbols: list[str] | None = None
     symbols: list[str] = Field(default_factory=lambda: ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY"])
     symbol_suffix: str = ""
-    primary_timeframe: str = "M1"
+    primary_timeframe: Literal["M1", "M5", "M15"] = "M1"
     confirm_timeframe: str = "M5"
     order_ttl_ms: int = 1500
     magic_number: int = 202602

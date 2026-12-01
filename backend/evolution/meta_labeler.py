@@ -58,14 +58,15 @@ class CalibratedMetaLabeler:
         y: np.ndarray,
         embargo_bars: int = 5,
         sample_weight: np.ndarray | None = None,
+        min_samples: int = 24,
     ) -> dict[str, float]:
         """Train on chronological train split with embargo gap, calibrate probabilities, and evaluate on OOS split."""
         n = len(x)
-        if n < 24 or len(np.unique(y)) < 2:
+        if n < max(12, int(min_samples)) or len(np.unique(y)) < 2:
             return {"trained": 0.0, "brier": self.brier_score, "oos_acc": self.oos_accuracy}
 
-        split = max(16, int(n * 0.75))
-        oos_start = min(n - 6, split + embargo_bars)
+        split = max(min(16, int(n * 0.75)), int(n * 0.75))
+        oos_start = min(n - 4, split + embargo_bars)
         x_tr, y_tr = x[:split], y[:split]
         sw_tr = np.asarray(sample_weight[:split], dtype=np.float64) if sample_weight is not None else None
         x_oos, y_oos = x[oos_start:], y[oos_start:]
@@ -156,9 +157,9 @@ class CalibratedMetaLabeler:
             return probs[:, 1]
         return np.full((len(x),), 0.55, dtype=np.float64)
 
-    def score(self, x: np.ndarray, y: np.ndarray) -> float | None:
+    def score(self, x: np.ndarray, y: np.ndarray, *, min_samples: int = 10) -> float | None:
         """Brier score (lower is better) on held-out samples; None without enough evidence."""
-        if not self.trained or len(x) < 10 or len(np.unique(y)) < 2:
+        if not self.trained or len(x) < max(5, int(min_samples)) or len(np.unique(y)) < 2:
             return None
         return round(float(brier_score_loss(y, self.predict_proba_batch(x))), 5)
 

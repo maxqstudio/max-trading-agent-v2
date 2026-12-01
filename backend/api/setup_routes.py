@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from backend.core.config import save_local_config
 from backend.core.env_file import EnvWriteError, update_env_file
 from backend.engine.orchestrator import TradingOrchestrator
+from backend.features.timeframe import normalize_timeframe, timeframe_profile
 from dataclasses import replace
 
 from backend.llm.base import LLMRequest
@@ -118,6 +119,7 @@ class CalibrationSetupRequest(BaseModel):
 
 class InstrumentsSetupRequest(BaseModel):
     entry_symbols: list[str] | None = Field(default=None, min_length=1, max_length=12)
+    primary_timeframe: Literal["M1", "M5", "M15"] | None = None
     order_ttl_ms: int | None = Field(default=None, ge=300, le=10000)
 
 
@@ -484,10 +486,31 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             if not cleaned:
                 raise HTTPException(status_code=400, detail="Select at least one valid symbol")
             updates["entry_symbols"] = list(dict.fromkeys(cleaned))
+        if req.primary_timeframe is not None:
+            updates["primary_timeframe"] = req.primary_timeframe
         if req.order_ttl_ms is not None:
             updates["order_ttl_ms"] = int(req.order_ttl_ms)
+        old_tf = normalize_timeframe(orch.config.instruments.primary_timeframe)
         if updates:
             orch.config.instruments = orch.config.instruments.model_copy(update=updates)
+            new_tf = normalize_timeframe(orch.config.instruments.primary_timeframe)
+            if new_tf != old_tf:
+                prof = timeframe_profile(new_tf)
+                orch.config.governor = orch.config.governor.model_copy(
+                    update={
+                        "min_trades_demote": prof["gov_min_demote"],
+                        "min_trades_promote": prof["gov_min_promote"],
+                        "probation_trades": prof["gov_probation_trades"],
+                        "rolling_window_trades": prof["gov_rolling_window"],
+                    }
+                )
+                orch.config.filters = orch.config.filters.model_copy(update={"min_samples": prof["filter_min_samples"]})
+                orch.config.evolution = orch.config.evolution.model_copy(update={"oos_min_trades": prof["oos_min_trades"]})
+                orch.config.paper = orch.config.paper.model_copy(update={"max_hold_min": prof["max_hold_min"]})
+                save_local_config("governor", orch.config.governor.model_dump())
+                save_local_config("filters", orch.config.filters.model_dump())
+                save_local_config("evolution", orch.config.evolution.model_dump())
+                save_local_config("paper", orch.config.paper.model_dump())
             orch.apply_active_config(orch.config)
             save_local_config("instruments", orch.config.instruments.model_dump())
         return {"instruments": orch.config.instruments.model_dump(), "mt5": mt5_view()}

@@ -152,6 +152,9 @@ export default function App() {
                 <span className="mono text-xs px-1.5 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/40 font-bold" title={rawEaVer ? `MT5 EA ${rawEaVer}` : 'EA v2.2'}>
                   {displayVersion}
                 </span>
+                <span className="mono text-xs px-1.5 py-0.5 rounded bg-[#3B82F6]/15 text-[#3B82F6] border border-[#3B82F6]/40 font-bold" title="Active strategy & calibration timeframe (resampled from M1)">
+                  {state?.primary_timeframe || 'M1'}
+                </span>
               </div>
               <div className="text-xs text-[#8A9BB5] mt-0.5">MT5 trading robot</div>
             </div>
