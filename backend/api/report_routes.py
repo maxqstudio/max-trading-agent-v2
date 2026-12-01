@@ -368,6 +368,11 @@ def register_report_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
                 "max_drawdown_pct": ob.get("max_drawdown_pct", 0.0),
             }
 
+        active_symbols = (
+            list(orch.config.instruments.entry_symbols)
+            if orch.config.instruments.entry_symbols is not None
+            else list(orch.config.instruments.symbols)
+        )
         report: dict[str, Any] = {
             "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "book": book_key,
@@ -376,7 +381,7 @@ def register_report_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
             "days_label": f"Last {days} days" if days > 0 else "All Time",
             "summary": summary,
             "leaderboard": leaderboard,
-            "by_symbol": _breakdown(trades, lambda t: t.symbol, start_eq, include_keys=orch.config.instruments.symbols),
+            "by_symbol": _breakdown(trades, lambda t: t.symbol, start_eq, include_keys=active_symbols),
             "by_strategy": _breakdown(trades, lambda t: t.strategy_id, start_eq),
             "by_regime": _breakdown(trades, lambda t: t.regime.value, start_eq),
             "by_exit": _breakdown(trades, lambda t: t.exit_reason, start_eq),

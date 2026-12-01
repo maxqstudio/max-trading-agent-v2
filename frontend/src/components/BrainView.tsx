@@ -91,15 +91,19 @@ export const BrainView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
           <p className="text-xs text-[#8A9BB5]">Live Thompson Sampling Bandit weights, NumPy 1D-CNN Sequence Net, Calibrated Meta-Labeler & RL-2 Q-Table</p>
           <p className="text-xs text-[#8A9BB5]">RL learning: closed paper / broker outcomes · {data?.rl_learning?.updates ?? 0} updates</p>
         </div>
-        <select
-          value={sym}
-          onChange={(e) => setSym(e.target.value)}
-          className="px-2.5 py-1.5 rounded-md cockpit-sub mono text-xs font-bold cursor-pointer"
-        >
-          {symbols.map((s) => (
-            <option key={s} value={s}>{s}</option>
-          ))}
-        </select>
+        {symbols.length > 1 ? (
+          <select
+            value={sym}
+            onChange={(e) => setSym(e.target.value)}
+            className="px-2.5 py-1.5 rounded-md cockpit-sub mono text-xs font-bold cursor-pointer"
+          >
+            {symbols.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+        ) : (
+          <span className="px-2.5 py-1 rounded-md cockpit-sub mono text-xs font-bold text-[#06B6D4]">{sym}</span>
+        )}
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">

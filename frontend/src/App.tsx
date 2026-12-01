@@ -4,8 +4,6 @@ import {
   AlertTriangle,
   BarChart3,
   Cpu,
-  FileText,
-  FlaskConical,
   LayoutGrid,
   OctagonAlert,
   Pause,
@@ -30,7 +28,38 @@ import type { DecisionEvent } from './types/trading';
 import { BullishLogo } from './components/BullishLogo';
 import { human, humanText } from './labels';
 
-type TabId = 'cockpit' | 'brain' | 'research' | 'report' | 'journal' | 'risk' | 'setup';
+type TabId = 'cockpit' | 'ai' | 'analytics' | 'settings';
+type AiSubTab = 'brain' | 'lab';
+type AnalyticsSubTab = 'report' | 'journal';
+type SettingsSubTab = 'risk' | 'setup';
+
+function SubTabBar<T extends string>({
+  items,
+  active,
+  onSelect,
+}: {
+  items: { id: T; label: string }[];
+  active: T;
+  onSelect: (id: T) => void;
+}) {
+  return (
+    <div className="flex items-center gap-1.5 border-b border-[#1F2D45] pb-2">
+      {items.map((it) => (
+        <button
+          key={it.id}
+          onClick={() => onSelect(it.id)}
+          className={`px-3 py-1.5 rounded-md text-xs font-bold cursor-pointer border transition-colors ${
+            active === it.id
+              ? 'bg-[#3B82F6]/15 text-[#3B82F6] border-[#3B82F6]/45'
+              : 'cockpit-sub text-[#8A9BB5] border-transparent hover:text-white'
+          }`}
+        >
+          {it.label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 // Result of a closed trade in the execution stream: from metadata, or parsed from older messages.
 function tradeResult(d: DecisionEvent): number | null {
@@ -43,6 +72,9 @@ function tradeResult(d: DecisionEvent): number | null {
 export default function App() {
   const { state, wsConnected } = useLiveTelemetry();
   const [tab, setTab] = useState<TabId>('cockpit');
+  const [aiSub, setAiSub] = useState<AiSubTab>('brain');
+  const [analyticsSub, setAnalyticsSub] = useState<AnalyticsSubTab>('report');
+  const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('risk');
   const [selectedSym, setSelectedSym] = useState('XAUUSD');
   const [logFilter, setLogFilter] = useState<'ALL' | 'EXEC' | 'BLOCK' | 'AI'>('ALL');
   const [killOpen, setKillOpen] = useState(false);
@@ -53,7 +85,8 @@ export default function App() {
     window.setTimeout(() => setToast(null), 3200);
   };
 
-  const symbols = state?.radar?.map((r) => r.symbol) || ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY'];
+  const symbols = state?.radar?.length ? state.radar.map((r) => r.symbol) : ['XAUUSD'];
+  const multiMarket = symbols.length > 1;
   const activeRadar = state?.radar?.find((r) => r.symbol === selectedSym) || state?.radar?.[0];
   const activeMt5Pos = state?.positions?.find((p) => p.symbol === activeRadar?.symbol);
   const paperPositions = state?.paper?.positions ?? [];
@@ -234,12 +267,9 @@ export default function App() {
         <aside className="lg:w-52 bg-[#0A101B] border-b lg:border-b-0 lg:border-r border-[#1F2D45] p-2 flex lg:flex-col gap-1 overflow-x-auto shrink-0">
           {[
             { id: 'cockpit' as TabId, label: 'Execution Cockpit', icon: LayoutGrid },
-            { id: 'brain' as TabId, label: 'AI Signal Diagnostics', icon: Cpu },
-            { id: 'research' as TabId, label: 'Calibration & Lab', icon: FlaskConical },
-            { id: 'report' as TabId, label: 'Performance Report', icon: BarChart3 },
-            { id: 'journal' as TabId, label: 'Trade Forensics', icon: FileText },
-            { id: 'risk' as TabId, label: 'Risk, Shields & MT5', icon: Shield },
-            { id: 'setup' as TabId, label: 'Setup (AI, Supervisor)', icon: Settings },
+            { id: 'ai' as TabId, label: 'AI & Calibration', icon: Cpu },
+            { id: 'analytics' as TabId, label: 'Analytics & Journal', icon: BarChart3 },
+            { id: 'settings' as TabId, label: 'Risk & Setup', icon: Settings },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -278,163 +308,33 @@ export default function App() {
 
         {/* Main Panel */}
         <main className="flex-1 p-3 space-y-3 overflow-x-hidden">
-          {tab === 'cockpit' && (
-            <>
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-                {/* Live M1 Chart Panel */}
-                <div className="xl:col-span-8 cockpit-card rounded-lg overflow-hidden flex flex-col">
-                  <div className="px-3 py-2 border-b border-[#1F2D45] flex items-center justify-between flex-wrap gap-2">
-                    <div className="flex rounded-md overflow-hidden border border-[#1F2D45] mono text-xs font-bold">
-                      {symbols.map((s) => (
-                        <button
-                          key={s}
-                          onClick={() => setSelectedSym(s)}
-                          className={`px-2.5 py-1 cursor-pointer ${
-                            selectedSym === s ? 'bg-[#3B82F6] text-white' : 'bg-[#121B2B] text-[#8A9BB5] hover:text-white'
-                          }`}
-                        >
-                          {s}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="flex items-center gap-3 text-xs mono">
-                      <span className="text-[#8A9BB5]">Readiness: <b className="text-[#10B981]">{activeRadar?.readiness ?? 0}%</b></span>
-                      <span className="text-[#8A9BB5]">Pressure: <b className="text-[#06B6D4]">{activeRadar?.buy_pressure ?? 50}% BUY</b></span>
-                    </div>
-                  </div>
-                  <LiveCandleChart symbolData={activeRadar} position={activePosForChart} />
-                </div>
-
-                {/* Multi-Pair AI Radar */}
-                <div className="xl:col-span-4 cockpit-card rounded-lg flex flex-col">
-                  <div className="px-3 py-2 border-b border-[#1F2D45] flex items-center justify-between text-xs">
-                    <div className="flex items-center gap-2 font-bold uppercase tracking-wider">
-                      <Activity className="w-3.5 h-3.5 text-[#06B6D4]" />
-                      <span>Multi-Pair AI Radar</span>
-                    </div>
-                    <span className="mono text-[#8A9BB5]">Click to focus</span>
-                  </div>
-                  <div className="p-2.5 space-y-2 flex-1 overflow-y-auto">
-                    {(state?.radar || []).map((r) => (
-                      <div
-                        key={r.symbol}
-                        onClick={() => setSelectedSym(r.symbol)}
-                        className={`p-2.5 rounded-md cockpit-sub cursor-pointer space-y-1.5 text-xs ${
-                          r.symbol === selectedSym ? 'border-[#3B82F6] ring-1 ring-[#3B82F6]/40' : ''
+          {tab === 'cockpit' && (() => {
+            const executionStreamCard = (
+              <div className={`${multiMarket ? 'xl:col-span-5' : 'xl:col-span-4'} cockpit-card rounded-lg flex flex-col`}>
+                <div className="px-3 py-2 border-b border-[#1F2D45] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold uppercase tracking-wider">Agent Execution Stream</span>
+                  <div className="flex gap-1">
+                    {(['ALL', 'EXEC', 'AI', 'BLOCK'] as const).map((f) => (
+                      <button
+                        key={f}
+                        onClick={() => setLogFilter(f)}
+                        className={`px-2 py-0.5 rounded cursor-pointer font-semibold ${
+                          logFilter === f ? 'bg-[#3B82F6] text-white' : 'cockpit-sub text-[#8A9BB5]'
                         }`}
                       >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-1.5">
-                            <span className="mono font-bold text-sm">{r.symbol}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] font-bold">{human(r.regime)}</span>
-                          </div>
-                          <span className="mono font-bold">{r.bid.toFixed(r.digits)}</span>
-                        </div>
-                        <div className="flex justify-between mono text-[#8A9BB5]">
-                          <span>Ask {r.ask.toFixed(r.digits)}</span>
-                          <span>Sp <b>{r.spread_points.toFixed(1)}pt</b> ({r.spread_atr_pct}% ATR)</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[#8A9BB5]">Readiness</span>
-                          <div className="flex-1 h-1.5 rounded-full bg-[#070B12] overflow-hidden">
-                            <div className="h-full bg-[#3B82F6] transition-all duration-300" style={{ width: `${r.readiness}%` }} />
-                          </div>
-                          <span className="mono font-bold">{r.readiness}%</span>
-                        </div>
-                      </div>
+                        {f}
+                      </button>
                     ))}
                   </div>
                 </div>
-              </div>
-
-              {/* Row 2: Live Positions & Cognitive Stream */}
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-                <div className="xl:col-span-7 cockpit-card rounded-lg flex flex-col">
-                  <div className="px-3 py-2 border-b border-[#1F2D45] flex items-center justify-between text-xs">
-                    <span className="font-bold uppercase tracking-wider">
-                      MT5 positions ({state?.positions?.length ?? 0}){paperPositions.length ? ` + Paper (${paperPositions.length})` : ''}
-                    </span>
-                    <span className={`mono font-bold ${floatingTotal >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
-                      Floating: {floatingTotal >= 0 ? '+' : ''}${floatingTotal.toFixed(2)}
-                    </span>
-                  </div>
-                  <div className="overflow-x-auto p-2">
-                    <table className="w-full text-xs text-left border-collapse">
-                      <thead>
-                        <tr className="border-b border-[#1F2D45] text-[#8A9BB5]">
-                          <th className="py-1.5 px-2">Pair / Strat</th>
-                          <th className="py-1.5 px-2">Side / Lot</th>
-                          <th className="py-1.5 px-2">Entry → Live</th>
-                          <th className="py-1.5 px-2">P&L</th>
-                          <th className="py-1.5 px-2">Exit management</th>
-                          <th className="py-1.5 px-2 text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#1F2D45]">
-                        {paperPositions.map((p) => (
-                          <tr key={`paper-${p.book ?? 'full'}-${p.symbol}`}>
-                            <td className="py-2 px-2"><div className="mono font-bold">{p.symbol} <span className={`px-1 rounded text-[10px] bg-[#F59E0B]/15 text-[#F59E0B]`}>{p.label || 'PAPER'}</span></div><div className="text-[#8A9BB5]">{human(p.strategy_id)}</div></td>
-                            <td className="py-2 px-2 mono"><span className={`px-1.5 py-0.5 rounded font-bold ${p.side === 'BUY' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#EF4444]/15 text-[#EF4444]'}`}>{p.side}</span> {p.volume}</td>
-                            <td className="py-2 px-2 mono">{p.entry_price} → <b>{p.current_price}</b></td>
-                            <td className={`py-2 px-2 mono font-bold ${p.profit >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{p.profit >= 0 ? '+' : ''}${p.profit.toFixed(2)}</td>
-                            <td className="py-2 px-2 mono text-[#8A9BB5]">SL {p.sl} / TP {p.tp}</td>
-                            <td className="py-2 px-2 text-right text-[#8A9BB5]">virtual</td>
-                          </tr>
-                        ))}
-                        {(state?.positions || []).length === 0 && paperPositions.length === 0 ? (
-                          <tr><td colSpan={6} className="py-6 text-center text-[#8A9BB5]">No open positions — AI actively hunting M1 setups...</td></tr>
-                        ) : (
-                          (state?.positions || []).map((p) => (
-                            <tr key={p.ticket}>
-                              <td className="py-2 px-2"><div className="mono font-bold">{p.symbol}</div><div className="text-[#8A9BB5]">{human(p.strategy_id)}</div></td>
-                              <td className="py-2 px-2 mono"><span className={`px-1.5 py-0.5 rounded font-bold ${p.side === 'BUY' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#EF4444]/15 text-[#EF4444]'}`}>{p.side}</span> {p.volume}</td>
-                              <td className="py-2 px-2 mono">{p.open_price} → <b>{p.current_price}</b></td>
-                              <td className={`py-2 px-2 mono font-bold ${p.profit >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{p.profit >= 0 ? '+' : ''}${p.profit.toFixed(2)}</td>
-                              <td className="py-2 px-2"><span className="px-1.5 py-0.5 rounded bg-[#06B6D4]/15 text-[#06B6D4] mono font-bold">{human(p.rl_exit_action)}</span></td>
-                              <td className="py-2 px-2 text-right">
-                                <button
-                                  onClick={async () => {
-                                    await api.closePosition(p.ticket);
-                                    showToast(`Close queued for #${p.ticket}`);
-                                  }}
-                                  className="px-2 py-0.5 rounded cockpit-sub font-bold cursor-pointer hover:bg-[#1F2D45]"
-                                >
-                                  Close
-                                </button>
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                <div className="xl:col-span-5 cockpit-card rounded-lg flex flex-col">
-                  <div className="px-3 py-2 border-b border-[#1F2D45] flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold uppercase tracking-wider">Agent Execution Stream</span>
-                    <div className="flex gap-1">
-                      {(['ALL', 'EXEC', 'AI', 'BLOCK'] as const).map((f) => (
-                        <button
-                          key={f}
-                          onClick={() => setLogFilter(f)}
-                          className={`px-2 py-0.5 rounded cursor-pointer font-semibold ${
-                            logFilter === f ? 'bg-[#3B82F6] text-white' : 'cockpit-sub text-[#8A9BB5]'
-                          }`}
-                        >
-                          {f}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="p-2 space-y-1.5 max-h-64 overflow-y-auto">
-                    {filteredDecisions.length === 0 ? (
-                      <div className="py-6 text-center text-xs text-[#8A9BB5]">Awaiting live decision telemetry...</div>
-                    ) : (
-                      filteredDecisions.map((d) => {
-                        const pnl = tradeResult(d);
-                        const tone = pnl == null ? '' : pnl > 0 ? 'win' : 'loss';
-                        return (
+                <div className={`p-2 space-y-1.5 overflow-y-auto ${multiMarket ? 'max-h-64' : 'max-h-[430px] flex-1'}`}>
+                  {filteredDecisions.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-[#8A9BB5]">Awaiting live decision telemetry...</div>
+                  ) : (
+                    filteredDecisions.map((d) => {
+                      const pnl = tradeResult(d);
+                      const tone = pnl == null ? '' : pnl > 0 ? 'win' : 'loss';
+                      return (
                         <div
                           key={d.id}
                           className={`p-2 rounded cockpit-sub text-xs space-y-0.5 ${tone ? 'border-l-4' : ''}`}
@@ -452,26 +352,231 @@ export default function App() {
                           </div>
                           <div className={`leading-snug ${tone === 'win' ? 'text-[#6EE7B7]' : tone === 'loss' ? 'text-[#FCA5A5]' : 'text-[#8A9BB5]'}`}>{humanText(d.message)}</div>
                         </div>
-                        );
-                      })
-                    )}
-                  </div>
+                      );
+                    })
+                  )}
                 </div>
               </div>
-            </>
-          )}
+            );
 
-          {tab === 'brain' && <div className="space-y-3"><BrainView symbols={symbols} /><SignalDiagnostics symbols={symbols} /></div>}
-          {tab === 'research' && <ResearchView symbols={symbols} onToast={showToast} />}
-          {tab === 'report' && (
+            return (
+              <>
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
+                  {/* Live M1 Chart Panel */}
+                  <div className="xl:col-span-8 cockpit-card rounded-lg overflow-hidden flex flex-col">
+                    <div className="px-3 py-2 border-b border-[#1F2D45] flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {multiMarket ? (
+                          <div className="flex rounded-md overflow-hidden border border-[#1F2D45] mono text-xs font-bold">
+                            {symbols.map((s) => (
+                              <button
+                                key={s}
+                                onClick={() => setSelectedSym(s)}
+                                className={`px-2.5 py-1 cursor-pointer ${
+                                  selectedSym === s ? 'bg-[#3B82F6] text-white' : 'bg-[#121B2B] text-[#8A9BB5] hover:text-white'
+                                }`}
+                              >
+                                {s}
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <>
+                            <span className="px-2.5 py-1 rounded-md bg-[#3B82F6] text-white mono text-xs font-bold">{symbols[0]}</span>
+                            {activeRadar && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] text-xs font-bold">
+                                {human(activeRadar.regime)}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3 text-xs mono">
+                        {!multiMarket && activeRadar && (
+                          <span className="text-[#8A9BB5]">
+                            Ask <b className="text-[#E6EDF7]">{activeRadar.ask.toFixed(activeRadar.digits)}</b>
+                          </span>
+                        )}
+                        <span className="text-[#8A9BB5]">Readiness: <b className="text-[#10B981]">{activeRadar?.readiness ?? 0}%</b></span>
+                        <span className="text-[#8A9BB5]">Pressure: <b className="text-[#06B6D4]">{activeRadar?.buy_pressure ?? 50}% BUY</b></span>
+                      </div>
+                    </div>
+                    <LiveCandleChart symbolData={activeRadar} position={activePosForChart} />
+                  </div>
+
+                  {/* Single-market focus puts Execution Stream beside chart (zero dead space); Multi-market shows AI Radar */}
+                  {multiMarket ? (
+                    <div className="xl:col-span-4 cockpit-card rounded-lg flex flex-col">
+                      <div className="px-3 py-2 border-b border-[#1F2D45] flex items-center justify-between text-xs">
+                        <div className="flex items-center gap-2 font-bold uppercase tracking-wider">
+                          <Activity className="w-3.5 h-3.5 text-[#06B6D4]" />
+                          <span>Multi-Pair AI Radar</span>
+                        </div>
+                        <span className="mono text-[#8A9BB5]">Click to focus</span>
+                      </div>
+                      <div className="p-2.5 space-y-2 flex-1 overflow-y-auto">
+                        {(state?.radar || []).map((r) => (
+                          <div
+                            key={r.symbol}
+                            onClick={() => setSelectedSym(r.symbol)}
+                            className={`p-2.5 rounded-md cockpit-sub cursor-pointer space-y-1.5 text-xs ${
+                              r.symbol === selectedSym ? 'border-[#3B82F6] ring-1 ring-[#3B82F6]/40' : ''
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center gap-1.5">
+                                <span className="mono font-bold text-sm">{r.symbol}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] font-bold">{human(r.regime)}</span>
+                              </div>
+                              <span className="mono font-bold">{r.bid.toFixed(r.digits)}</span>
+                            </div>
+                            <div className="flex justify-between mono text-[#8A9BB5]">
+                              <span>Ask {r.ask.toFixed(r.digits)}</span>
+                              <span>Sp <b>{r.spread_points.toFixed(1)}pt</b> ({r.spread_atr_pct}% ATR)</span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[#8A9BB5]">Readiness</span>
+                              <div className="flex-1 h-1.5 rounded-full bg-[#070B12] overflow-hidden">
+                                <div className="h-full bg-[#3B82F6] transition-all duration-300" style={{ width: `${r.readiness}%` }} />
+                              </div>
+                              <span className="mono font-bold">{r.readiness}%</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    executionStreamCard
+                  )}
+                </div>
+
+                {/* Row 2: Open Positions (full-width in single-market focus; paired with Execution Stream in multi-market) */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
+                  <div className={`${multiMarket ? 'xl:col-span-7' : 'xl:col-span-12'} cockpit-card rounded-lg flex flex-col`}>
+                    <div className="px-3 py-2 border-b border-[#1F2D45] flex items-center justify-between text-xs">
+                      <span className="font-bold uppercase tracking-wider">
+                        MT5 positions ({state?.positions?.length ?? 0}){paperPositions.length ? ` + Paper (${paperPositions.length})` : ''}
+                      </span>
+                      <span className={`mono font-bold ${floatingTotal >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
+                        Floating: {floatingTotal >= 0 ? '+' : ''}${floatingTotal.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto p-2">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-[#1F2D45] text-[#8A9BB5]">
+                            <th className="py-1.5 px-2">Pair / Strat</th>
+                            <th className="py-1.5 px-2">Side / Lot</th>
+                            <th className="py-1.5 px-2">Entry → Live</th>
+                            <th className="py-1.5 px-2">P&L</th>
+                            <th className="py-1.5 px-2">Exit management</th>
+                            <th className="py-1.5 px-2 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1F2D45]">
+                          {paperPositions.map((p) => (
+                            <tr key={`paper-${p.book ?? 'full'}-${p.symbol}`}>
+                              <td className="py-2 px-2"><div className="mono font-bold">{p.symbol} <span className={`px-1 rounded text-[10px] bg-[#F59E0B]/15 text-[#F59E0B]`}>{p.label || 'PAPER'}</span></div><div className="text-[#8A9BB5]">{human(p.strategy_id)}</div></td>
+                              <td className="py-2 px-2 mono"><span className={`px-1.5 py-0.5 rounded font-bold ${p.side === 'BUY' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#EF4444]/15 text-[#EF4444]'}`}>{p.side}</span> {p.volume}</td>
+                              <td className="py-2 px-2 mono">{p.entry_price} → <b>{p.current_price}</b></td>
+                              <td className={`py-2 px-2 mono font-bold ${p.profit >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{p.profit >= 0 ? '+' : ''}${p.profit.toFixed(2)}</td>
+                              <td className="py-2 px-2 mono text-[#8A9BB5]">SL {p.sl} / TP {p.tp}</td>
+                              <td className="py-2 px-2 text-right text-[#8A9BB5]">virtual</td>
+                            </tr>
+                          ))}
+                          {(state?.positions || []).length === 0 && paperPositions.length === 0 ? (
+                            <tr><td colSpan={6} className="py-6 text-center text-[#8A9BB5]">No open positions — AI actively hunting M1 setups...</td></tr>
+                          ) : (
+                            (state?.positions || []).map((p) => (
+                              <tr key={p.ticket}>
+                                <td className="py-2 px-2"><div className="mono font-bold">{p.symbol}</div><div className="text-[#8A9BB5]">{human(p.strategy_id)}</div></td>
+                                <td className="py-2 px-2 mono"><span className={`px-1.5 py-0.5 rounded font-bold ${p.side === 'BUY' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#EF4444]/15 text-[#EF4444]'}`}>{p.side}</span> {p.volume}</td>
+                                <td className="py-2 px-2 mono">{p.open_price} → <b>{p.current_price}</b></td>
+                                <td className={`py-2 px-2 mono font-bold ${p.profit >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>{p.profit >= 0 ? '+' : ''}${p.profit.toFixed(2)}</td>
+                                <td className="py-2 px-2"><span className="px-1.5 py-0.5 rounded bg-[#06B6D4]/15 text-[#06B6D4] mono font-bold">{human(p.rl_exit_action)}</span></td>
+                                <td className="py-2 px-2 text-right">
+                                  <button
+                                    onClick={async () => {
+                                      await api.closePosition(p.ticket);
+                                      showToast(`Close queued for #${p.ticket}`);
+                                    }}
+                                    className="px-2 py-0.5 rounded cockpit-sub font-bold cursor-pointer hover:bg-[#1F2D45]"
+                                  >
+                                    Close
+                                  </button>
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                  {multiMarket && executionStreamCard}
+                </div>
+              </>
+            );
+          })()}
+
+          {tab === 'ai' && (
             <div className="space-y-3">
-              <ReportView onToast={showToast} />
-              <PaperCompare />
+              <SubTabBar
+                items={[
+                  { id: 'brain', label: 'Live Brain & Signals' },
+                  { id: 'lab', label: 'Calibration & Training Lab' },
+                ]}
+                active={aiSub}
+                onSelect={setAiSub}
+              />
+              {aiSub === 'brain' ? (
+                <div className="space-y-3">
+                  <BrainView symbols={symbols} />
+                  <SignalDiagnostics symbols={symbols} />
+                </div>
+              ) : (
+                <ResearchView symbols={symbols} onToast={showToast} />
+              )}
             </div>
           )}
-          {tab === 'journal' && <ForensicsView symbols={symbols} />}
-          {tab === 'risk' && <RiskConfigView onToast={showToast} />}
-          {tab === 'setup' && <SetupView onToast={showToast} />}
+
+          {tab === 'analytics' && (
+            <div className="space-y-3">
+              <SubTabBar
+                items={[
+                  { id: 'report', label: 'Performance Report & Paper' },
+                  { id: 'journal', label: 'Trade Forensics Journal' },
+                ]}
+                active={analyticsSub}
+                onSelect={setAnalyticsSub}
+              />
+              {analyticsSub === 'report' ? (
+                <div className="space-y-3">
+                  <ReportView onToast={showToast} />
+                  <PaperCompare />
+                </div>
+              ) : (
+                <ForensicsView symbols={symbols} />
+              )}
+            </div>
+          )}
+
+          {tab === 'settings' && (
+            <div className="space-y-3">
+              <SubTabBar
+                items={[
+                  { id: 'risk', label: 'Risk, Shields & MT5' },
+                  { id: 'setup', label: 'Setup (Costs, Filters, AI)' },
+                ]}
+                active={settingsSub}
+                onSelect={setSettingsSub}
+              />
+              {settingsSub === 'risk' ? (
+                <RiskConfigView onToast={showToast} />
+              ) : (
+                <SetupView onToast={showToast} />
+              )}
+            </div>
+          )}
         </main>
       </div>
 

@@ -220,13 +220,21 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
     # --- Risk, Shields & Broker Config ---
     @api.get("/config")
     async def get_config() -> dict[str, Any]:
+        active = (
+            set(orchestrator.config.instruments.entry_symbols)
+            if orchestrator.config.instruments.entry_symbols is not None
+            else None
+        )
         return {
             "risk": orchestrator.config.risk.model_dump(),
             "shields": orchestrator.config.shields.model_dump(),
             "ai": orchestrator.config.ai.model_dump(),
             "auto_promote_challenger": orchestrator.config.app.auto_promote_challenger,
             "hard_guard": orchestrator.hard_guard.model_dump(),
-            "symbol_specs": [s.model_dump() for s in orchestrator.specs.values()],
+            "symbol_specs": [
+                s.model_dump() for s in orchestrator.specs.values()
+                if active is None or s.symbol in active
+            ],
             "llm_provider": ",".join(r.name for r in orchestrator.llm.active) or "deterministic",
             "telegram_configured": bool(orchestrator.env.telegram_bot_token and orchestrator.env.telegram_chat_id),
             "bridge_token_masked": ("..." + orchestrator.env.bridge_auth_token[-4:]) if orchestrator.env.bridge_auth_token else "(not set)",
