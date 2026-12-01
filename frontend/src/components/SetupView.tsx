@@ -48,10 +48,12 @@ export const SetupView: React.FC<{ onToast: (msg: string) => void }> = ({ onToas
   const [testResults, setTestResults] = useState<Record<string, string>>({});
   const [sup, setSup] = useState<any>(null);
   const [addPick, setAddPick] = useState('');
+  const [paperCapital, setPaperCapital] = useState('10000');
 
   const load = async () => {
     const s = await api.getSetup();
     setSetup(s);
+    setPaperCapital(String(s.paper?.start_equity ?? 10000));
     setChain(s.llm.chain);
     setMainChain(s.llm.main_chain || []);
     setFastChain(s.llm.fast_chain || []);
@@ -438,6 +440,18 @@ export const SetupView: React.FC<{ onToast: (msg: string) => void }> = ({ onToas
             <p className="text-[#8A9BB5]">
               Broker symbol names (e.g. XAUUSD.m) are detected by the EA. start_all.bat installs and compiles the EA.
             </p>
+          </div>
+          <div className="panel p-4 space-y-3">
+            <h3 className="font-bold">Paper capital (USD)</h3>
+            <p className="text-xs text-[#8A9BB5]">Set the starting capital, for example $100. Accumulated paper P&amp;L is retained. Close paper positions before saving.</p>
+            <label className="block text-xs">Starting capital
+              <input type="number" min="0.01" step="0.01" value={paperCapital} onChange={e => setPaperCapital(e.target.value)} className={inputCls} />
+            </label>
+            <button className={btnCls} disabled={busy==='capital' || !Number.isFinite(Number(paperCapital)) || Number(paperCapital)<=0} onClick={async () => {
+              setBusy('capital');
+              try { const paper=await api.putPaperCapital(Number(paperCapital)); setSetup({...setup,paper}); onToast('Paper capital saved'); }
+              catch(e) { onToast(String(e)); } finally { setBusy(''); }
+            }}>Save paper capital</button>
           </div>
           {setup.costs && (
             <BrokerCostsCard costs={setup.costs} onSaved={(c) => setSetup({ ...setup, costs: c })} onToast={onToast} />

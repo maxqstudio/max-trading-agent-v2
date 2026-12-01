@@ -278,7 +278,9 @@ class TradingOrchestrator:
             self.bandit.load_dict(restored["bandit"])
             self.rl_exit.load_dict(restored["rl_exit"])
             self.online_rl_ids=set(restored.get("receipts",[]))
-        self.signal_diagnostics.extend(await self.db.get_kv("signal_diagnostics_v1") or [])
+        selected=self.config.instruments.entry_symbols
+        self.signal_diagnostics.extend(row for row in (await self.db.get_kv("signal_diagnostics_v1") or [])
+            if selected is None or row["symbol"] in selected)
 
         snaps = await self.db.list_snapshots()
         if snaps:
@@ -648,6 +650,8 @@ class TradingOrchestrator:
         )
 
     async def _evaluate_symbol_on_bar_close(self, bar: Bar, now_sec: int) -> None:
+        if self.config.instruments.entry_symbols is not None and bar.symbol not in self.config.instruments.entry_symbols:
+            return
         t0 = time.perf_counter()
         sym = bar.symbol
         self.scans_count += 1
@@ -733,12 +737,10 @@ class TradingOrchestrator:
             "ichi_m15": int(ichi_m15 * side_sign),
         }
         entry_features = feat_vec.tolist()
-        if not self.ml_labeler.trained:
-            await self.signal_stage(frame,"ML","WARMUP","ML model is not trained; broker entry withheld")
-            await self._log_decision(DecisionEvent(symbol=sym,category="BLOCK",tag="ML UNAVAILABLE",
-                strategy_id=best_sig.strategy_id,side=best_sig.side.value,message="Entry requires a trained ML model"))
-            return
-        ml_prob = entry["probability"]
+        cold_start = not self.ml_labeler.trained
+        ml_prob = .5 if cold_start else entry["probability"]
+        if cold_start:
+            await self.signal_stage(frame,"ML","BYPASS","No trained champion; deterministic entry collects learning outcomes")
         dl_align = dl_pred.prob_up if best_sig.side == Side.BUY else dl_pred.prob_down
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -747,9 +749,10 @@ class TradingOrchestrator:
         ml_cutoff = effective_ml_cutoff(self.config.ai.ml_min_probability, sig_rr)
         self.readiness[sym] = min(98, int(ml_prob * 100))
 
-        await self.signal_stage(frame,"ML","PASS" if ml_prob>=ml_cutoff else "REJECT",
-            f"P(win) {ml_prob:.4f}; cutoff {ml_cutoff:.4f}")
-        if ml_prob < ml_cutoff:
+        if not cold_start:
+            await self.signal_stage(frame,"ML","PASS" if ml_prob>=ml_cutoff else "REJECT",
+                f"P(win) {ml_prob:.4f}; cutoff {ml_cutoff:.4f}")
+        if not cold_start and ml_prob < ml_cutoff:
             self.active_thought = f"{sym} {best_sig.strategy_id} {best_sig.side.value} filtered by ML Meta-Labeler (P={ml_prob:.2f} < {ml_cutoff:.2f}, RR {sig_rr:.1f})"
             await self._log_decision(
                 DecisionEvent(
@@ -1036,7 +1039,12 @@ class TradingOrchestrator:
         return frame
 
     async def signal_stage(self,frame,stage,status,detail):
+        previous=frame["stages"].get(stage,{})
         frame["stages"][stage]={"status":status,"detail":detail,"updated_at_ms":utc_now_ms()}
+        if stage in {"LLM","ML","DL"} and status in {"PASS","REJECT","ERROR","DISABLED","BYPASS","WARMUP"} and previous.get("status")!=status:
+            await self._log_decision(DecisionEvent(symbol=frame["symbol"],category="BLOCK" if status in {"REJECT","ERROR"} else "AI",
+                tag=f"{stage} {status}",strategy_id=frame.get("strategy",""),side=frame.get("side",""),message=detail,
+                metadata={"component":stage,"reason":status,"source":frame["source"],"diagnostic_id":frame["id"]}))
         await self.db.set_kv("signal_diagnostics_v1",list(self.signal_diagnostics),utc_now_ms())
 
     async def signal_stage_by_id(self,identifier,stage,status,detail):
@@ -1954,6 +1962,8 @@ class TradingOrchestrator:
         coverage = await self.db.get_bar_coverage("M1")
         symbols = dict.fromkeys([*self.bars, *(str(row["symbol"]) for row in coverage)])
         for sym in symbols:
+            if self.config.instruments.entry_symbols is not None and sym not in self.config.instruments.entry_symbols:
+                continue
             buf = self.bars.get(sym, ())
             stored = await self.db.load_recent_bars(sym, "M1", limit=limit)
             live = list(buf)
@@ -2040,6 +2050,7 @@ class TradingOrchestrator:
             samples = await self.experiences.training_samples(
                 train_cut=cutoff, half_life_days=config.evolution.recency_half_life_days,
                 replay=(replay_trades, replay_x) if dry_run else None,
+                symbols=set(config.instruments.entry_symbols) if config.instruments.entry_symbols is not None else None,
             )
             recent_trades = [] if research else await self.db.list_trades(limit=60, max_close_time=cutoff)
             reflection = None if research else await self.reflector.reflect(recent_trades, config)
@@ -2234,6 +2245,8 @@ class TradingOrchestrator:
         seen: set[str] = set()
         for row in raw_cov:
             sym = str(row["symbol"])
+            if self.config.instruments.entry_symbols is not None and sym not in self.config.instruments.entry_symbols:
+                continue
             seen.add(sym)
             n_bars = int(row["bars"] or 0)
             min_ts = int(row["min_ts"] or 0)
@@ -2259,7 +2272,9 @@ class TradingOrchestrator:
                     "pct_of_window": round(min(100.0, (n_bars / target_bars) * 100.0), 1),
                 }
             )
-        for sym in self.config.instruments.symbols:
+        selected_symbols = (self.config.instruments.entry_symbols if self.config.instruments.entry_symbols is not None
+                            else self.config.instruments.symbols)
+        for sym in selected_symbols:
             if sym not in seen:
                 coverage.append(
                     {
@@ -2271,6 +2286,11 @@ class TradingOrchestrator:
                         "pct_of_window": 0.0,
                     }
                 )
+        audit = self.last_research_audit
+        selected = self.config.instruments.entry_symbols
+        audit_symbols = {row["symbol"] for row in audit.get("coverage", [])} if audit else set()
+        scope_mismatch = bool(audit is not None and selected is not None and
+                              (not audit_symbols or not audit_symbols.issubset(set(selected))))
         return {
             "running": self.evolution_running or (
                 self._research_task is not None and not self._research_task.done()
@@ -2292,7 +2312,8 @@ class TradingOrchestrator:
                 "val_acc": round(self.dl_net.last_val_accuracy, 4),
             },
             "ml_champion": self.ml_labeler.diagnostics(),
-            "last_audit": self.last_research_audit,
+            "last_audit": None if scope_mismatch else audit,
+            "audit_scope_message": "Previous audit used other symbols. Run a new audit for the selected market." if scope_mismatch else None,
         }
 
     async def import_research_csv(self, filename: str, content: str) -> dict[str, Any]:
@@ -2477,6 +2498,8 @@ class TradingOrchestrator:
         stale_sec = round((now_ms - self.last_bridge_sync_ms) / 1000.0, 1) if self.last_bridge_sync_ms else 999.0
         radar = []
         for sym in self.config.instruments.symbols:
+            if self.config.instruments.entry_symbols is not None and sym not in self.config.instruments.entry_symbols:
+                continue
             tk = self.ticks.get(sym)
             spec = self.specs.get(sym, DEFAULT_SPECS["XAUUSD"])
             b_list = list(self.bars.get(sym, ()))

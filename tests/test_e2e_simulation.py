@@ -15,6 +15,7 @@ from backend.storage.database import Database
 
 def test_e2e_authenticated_bridge_simulation_evolution_and_kill_switch(tmp_path: Path) -> None:
     cfg = load_trading_config()
+    cfg.instruments.entry_symbols = None  # Exercise all-symbol discovery and bridge compatibility.
     cfg.app.database_path = str(tmp_path / "e2e.db")
     cfg.app.snapshots_dir = str(tmp_path / "snaps")
     cfg.evolution.wfo_trials = 4

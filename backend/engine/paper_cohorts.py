@@ -14,7 +14,7 @@ from backend.risk.manager import PortfolioRiskManager
 
 COHORTS = {
     "full": ("Full Entry", True, True, True, True, False),
-    "veto": ("Full Entry + LLM Veto", True, True, True, True, True),
+    "veto": ("Full Entry + LLM", True, True, True, True, True),
 }
 PAPER_BOOKS={name:f"PAPER-FULL-V2-{name.upper()}" for name in COHORTS}
 PAPER_LABELS={name:values[0] for name,values in COHORTS.items()}
@@ -102,6 +102,7 @@ async def scan_cohorts(orch,symbol,*,signals,bars,assess,spec,dl,spread_pts,htf,
     ledger=orch.paper_books["full"]
     tick=orch.ticks.get(symbol)
     if not orch.config.paper.enabled or tick is None:return
+    if orch.config.instruments.entry_symbols is not None and symbol not in orch.config.instruments.entry_symbols:return
     if any(symbol in b.positions or symbol in b.reviewing for b in orch.paper_books.values()):return
     if ledger.scanned.get(symbol)==bars[-1].timestamp:return
     if abs(utc_now_ms()-tick.timestamp_ms)>15000:return
@@ -112,17 +113,16 @@ async def scan_cohorts(orch,symbol,*,signals,bars,assess,spec,dl,spread_pts,htf,
     if signal is None:
         await orch._save_paper()
         return
+    probability=entry["probability"] if orch.ml_labeler.trained else .5
     if not orch.ml_labeler.trained:
-        await orch.signal_stage(frame,"ML","WARMUP","ML model is not trained; entry withheld")
-        await orch._save_paper()
-        return
-    probability=entry["probability"]
-    if probability<entry["cutoff"]:
+        await orch.signal_stage(frame,"ML","BYPASS","No trained champion; deterministic entry collects learning outcomes")
+    if orch.ml_labeler.trained and probability<entry["cutoff"]:
         await orch.signal_stage(frame,"ML","REJECT",f"P(win) {probability:.4f} < cutoff {entry['cutoff']:.4f}")
         await explain(orch,"full",symbol,"ML_FILTER",f"P(win) {probability:.4f} < {entry['cutoff']:.4f}")
         await orch._save_paper()
         return
-    await orch.signal_stage(frame,"ML","PASS",f"P(win) {probability:.4f} >= cutoff {entry['cutoff']:.4f}; DL included as input")
+    if orch.ml_labeler.trained:
+        await orch.signal_stage(frame,"ML","PASS",f"P(win) {probability:.4f} >= cutoff {entry['cutoff']:.4f}; DL included as input")
     sign=1 if signal.side==Side.BUY else -1
     context=dict(htf_m15=alignment(sign,htf[0]),htf_h1=alignment(sign,htf[1]),session=session_of(bars[-1].timestamp,orch.server_offset_sec),
         ichi_m15=int(sign*ichi),diagnostic_id=frame["id"])
@@ -193,7 +193,7 @@ async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,
             verdict=orch.supervisor.evaluate_from_brief(signal.symbol,signal.side,signal.strategy_id)
         if generation!=orch.paper_generation:return
         if verdict.error or not verdict.allows_entry:
-            await orch.signal_stage(frame,"LLM","ERROR" if verdict.error else "REJECT","LLM unavailable" if verdict.error else "LLM vetoed; virtual Full Entry only")
+            await orch.signal_stage(frame,"LLM","ERROR" if verdict.error else "REJECT",f"LLM unavailable: {verdict.error}" if verdict.error else f"LLM vetoed; virtual Full Entry only. {getattr(verdict, 'reason', '')}")
             await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,features,veto="NONE" if verdict.error else "REJECT",frame=frame)
             return
         tick=orch.ticks.get(signal.symbol)

@@ -271,3 +271,18 @@ def test_costs_include_current_spread_without_assuming_zero_for_missing_quotes(c
     assert abs(row["total_cost_per_lot"]-(spread+1.+slip))<1e-6
     tick.timestamp_ms-=60000
     assert orch.paper_costs(sym)["total_cost_per_lot"] is None
+
+def test_paper_capital_preserves_pnl_and_persists_without_resetting_learning(client):
+    c,_,o=client
+    c.portal.call(o.db.connect)
+    o.paper_books['full'].equity=9990
+    response=c.put('/api/setup/paper',json={'start_equity':100})
+    assert response.status_code==200
+    assert o.paper_books['full'].equity==90
+    assert o.paper_books['veto'].equity==100
+    assert c.get('/api/setup').json()['paper']['start_equity']==100
+    assert 'start_equity: 100' in Path('config/local.yaml').read_text()
+    assert c.put('/api/setup/paper',json={'start_equity':0}).status_code==422
+    o.paper_books['full'].reviewing.add('XAUUSD')
+    assert c.put('/api/setup/paper',json={'start_equity':200}).status_code==409
+    assert o.config.paper.start_equity==100

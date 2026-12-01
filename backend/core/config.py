@@ -26,6 +26,7 @@ class AppConfig(BaseModel):
 
 
 class InstrumentsConfig(BaseModel):
+    entry_symbols: list[str] | None = None
     symbols: list[str] = Field(default_factory=lambda: ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY"])
     symbol_suffix: str = ""
     primary_timeframe: str = "M1"

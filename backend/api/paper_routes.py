@@ -109,7 +109,7 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
             "rows": rows,
             "challengers": challengers,
             "ai_cost_today_usd": ai_cost,
-            "note": "Two exclusive paper modes: Full Entry and Full Entry + LLM Veto. One visible position per setup; LLM approval routes to the veto mode, rejection/unavailability routes to virtual Full Entry only. Outcomes are not parallel ablation cohorts. Original pipeline: RAW -> RL1 -> ML with DL inputs -> Risk -> final LLM veto -> Entry -> RL2. Training uses the original weighted experience sources and online closed outcomes.",
+            "note": "Two exclusive paper modes: Full Entry and Full Entry + LLM. One visible position per setup; LLM approval routes to the veto mode, rejection/unavailability routes to virtual Full Entry only. Outcomes are not parallel ablation cohorts. Original pipeline: RAW -> RL1 -> ML with DL inputs -> Risk -> final LLM veto -> Entry -> RL2. Training uses the original weighted experience sources and online closed outcomes.",
             "settings": {"exits": orch.config.exits.model_dump()},
         }
 
