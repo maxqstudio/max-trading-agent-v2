@@ -364,6 +364,14 @@ class TradingOrchestrator:
                 )
                 self.gate._shadow_trades_for_challenger = list(reversed(trades[:candidate.shadow_trades]))
         self.last_research_audit = await self.db.get_kv("last_research_audit")
+        if self.config.governor.enabled and isinstance(self.last_research_audit, dict):
+            audit_utc = str(self.last_research_audit.get("generated_utc") or "")
+            by_strat = ((self.last_research_audit.get("oos_backtest") or {}).get("by_strategy") or [])
+            if by_strat and audit_utc and audit_utc != self.governor.last_oos_audit_utc:
+                gov_evs = self.governor.evaluate_from_oos(by_strat, audit_utc=audit_utc)
+                await self._save_governor()
+                if gov_evs:
+                    await self._handle_governor_events(gov_evs)
 
     def apply_active_config(self, cfg: TradingConfig) -> None:
         self.config = cfg

@@ -183,6 +183,15 @@ async def run_calibration_cycle(
             if persist_audit:
                 await orch.db.set_kv("last_research_audit", audit, utc_now_ms())
                 orch.last_research_audit = audit
+                if orch.config.governor.enabled:
+                    by_strat = ((audit.get("oos_backtest") or {}).get("by_strategy") or [])
+                    if by_strat:
+                        gov_evs = orch.governor.evaluate_from_oos(
+                            by_strat, audit_utc=str(audit.get("generated_utc") or "")
+                        )
+                        await orch._save_governor()
+                        if gov_evs:
+                            await orch._handle_governor_events(gov_evs)
             result["audit"] = audit
         if published_snapshot is not None:
             await orch._log_decision(

@@ -112,6 +112,7 @@ class StatisticalGovernor:
         self.account_dd_pct: float = 0.0
         self.account_state_ts: int = 0
         self.account_reason: str = "Normal equity drawdown"
+        self.last_oos_audit_utc: str = ""
         self.events: list[dict[str, Any]] = []
         self._virtual_open: dict[str, VirtualShadowTrade] = {}  # key = f"{symbol}:{strategy_id}"
 
@@ -332,9 +333,17 @@ class StatisticalGovernor:
             return self._push_event(strategy_id, old, rec.state, why, ts, stats)
         return None
 
-    def evaluate_from_oos(self, by_strategy: list[dict[str, Any]], now_sec: int | None = None) -> list[dict[str, Any]]:
-        """Evaluate strategies directly from an OOS audit breakdown (useful on cold start)."""
+    def evaluate_from_oos(
+        self,
+        by_strategy: list[dict[str, Any]],
+        now_sec: int | None = None,
+        *,
+        audit_utc: str = "",
+    ) -> list[dict[str, Any]]:
+        """Evaluate strategies directly from an OOS audit breakdown (useful on cold start & post-calibration)."""
         ts = int(now_sec if now_sec is not None else time.time())
+        if audit_utc:
+            self.last_oos_audit_utc = str(audit_utc)
         transitions: list[dict[str, Any]] = []
         for row in by_strategy:
             sid = str(row.get("group", "")).strip()
@@ -438,6 +447,7 @@ class StatisticalGovernor:
             "account_dd_pct": self.account_dd_pct,
             "account_state_ts": self.account_state_ts,
             "account_reason": self.account_reason,
+            "last_oos_audit_utc": self.last_oos_audit_utc,
             "records": {sid: r.to_dict() for sid, r in self.records.items()},
             "events": self.events[:50],
         }
@@ -451,6 +461,7 @@ class StatisticalGovernor:
         self.account_dd_pct = float(data.get("account_dd_pct", 0.0))
         self.account_state_ts = int(data.get("account_state_ts", 0))
         self.account_reason = str(data.get("account_reason", "Normal equity drawdown"))
+        self.last_oos_audit_utc = str(data.get("last_oos_audit_utc", ""))
         for sid, raw in (data.get("records") or {}).items():
             if isinstance(raw, dict):
                 self.records[sid] = StrategyGovRecord.from_dict({**raw, "strategy_id": sid})
