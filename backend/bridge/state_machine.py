@@ -66,10 +66,13 @@ class TrackedPositionMeta:
     tp_stages: list[float] = field(default_factory=list)
     position_id: int = 0
     initial_volume: float = 0.0
+    missing_since_sec: int = 0
 
 
 class IdempotentOrderStateMachine:
     """Prevents duplicate/stale orders on HTTP bridge & reconciles authoritative MT5 live positions."""
+
+    MISSING_CLOSE_TIMEOUT_SEC: int = 120
 
     def __init__(self, order_ttl_ms: int = 1500) -> None:
         self.order_ttl_ms = order_ttl_ms
@@ -258,7 +261,11 @@ class IdempotentOrderStateMachine:
                     meta.position_id = tk
                 broker_close = reported_closes.get(meta.position_id)
                 if broker_closes is not None and broker_close is None:
-                    continue
+                    if meta.missing_since_sec == 0:
+                        meta.missing_since_sec = now_sec
+                        continue
+                    if (now_sec - meta.missing_since_sec) < self.MISSING_CLOSE_TIMEOUT_SEC:
+                        continue
                 prev_pos = self._last_mt5_positions.get(tk)
                 if broker_close is None:
                     self.mark_close_persisted(tk)
@@ -348,6 +355,7 @@ class IdempotentOrderStateMachine:
                 self.active_positions[tk] = meta
 
             meta.position_id = pos.position_id or meta.position_id or tk
+            meta.missing_since_sec = 0
             cur_r = (
                 (pos.current_price - meta.entry_price) / meta.initial_risk_price
                 if meta.side == Side.BUY

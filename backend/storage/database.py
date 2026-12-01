@@ -404,7 +404,8 @@ class Database:
         self, snapshots: list[ChampionSnapshot], candidate: ChallengerCandidate | None = None,
     ) -> None:
         """Commit the active Champion pointer and its candidate transition together."""
-        async with aiosqlite.connect(str(self.db_path)) as conn:
+        async with aiosqlite.connect(str(self.db_path), timeout=5.0) as conn:
+            await conn.execute("PRAGMA busy_timeout=5000;")
             await conn.executemany(
                 "INSERT OR REPLACE INTO snapshots (version_id, created_at_ms, status, payload_json) VALUES (?, ?, ?, ?)",
                 [(snap.version_id, snap.created_at_ms, snap.status, snap.model_dump_json()) for snap in snapshots],
@@ -493,7 +494,8 @@ class Database:
         await self.conn.commit()
 
     async def replace_backtest_experiences(self, rows: list[tuple[Any, ...]]) -> None:
-        async with aiosqlite.connect(str(self.db_path)) as conn:
+        async with aiosqlite.connect(str(self.db_path), timeout=5.0) as conn:
+            await conn.execute("PRAGMA busy_timeout=5000;")
             await conn.execute("DELETE FROM experiences WHERE source = 'BACKTEST' AND book = 'training_ground'")
             await conn.executemany(self._INSERT_EXPERIENCE, rows)
             await conn.commit()

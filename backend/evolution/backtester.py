@@ -162,7 +162,7 @@ class CausalBacktester:
                 cur_sl = sl
                 mae_r = 0.0
                 mfe_r = 0.0
-                exit_price = fill_bar.close
+                exit_price = fill_bar.close if best_sig.side == Side.BUY else (fill_bar.close + spread_price)
                 exit_bar_idx = i + 1
                 exit_reason = "TIME_EXPIRY"
                 rl_trace = ["HOLD"]
@@ -210,7 +210,7 @@ class CausalBacktester:
                         cur_sl=new_stage
                     if cur_sl!=sl and rl_trace[-1]!="RULE_EXIT":
                         rl_trace.append("RULE_EXIT")
-                    exit_price = b.close
+                    exit_price = b.close if best_sig.side == Side.BUY else (b.close + spread_price)
                     exit_bar_idx = j
 
                 raw_pnl_r = (

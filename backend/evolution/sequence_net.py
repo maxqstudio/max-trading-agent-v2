@@ -303,7 +303,7 @@ class SequenceConvNet:
         return {"loss": round(float(loss), 5), "acc": round(float(np.mean(np.argmax(dir_p, axis=1) == y_dir)), 4), "n": float(len(x))}
 
     def predict(self, seq: np.ndarray | None) -> DLPrediction:
-        if seq is None:
+        if seq is None or not self.trained:
             return DLPrediction(trained=self.trained)
         x = seq[None, :, :] if seq.ndim == 2 else seq
         dir_p, vol_p, _ = self._forward(x)
