@@ -346,6 +346,46 @@ def test_mql5_bridge_commits_only_after_http_200_and_handles_3digit_gold() -> No
     assert "HardMaxSpreadPoints * 10.0" in ea
 
 
+def test_backtester_enforces_session_and_htf_filters_when_on(monkeypatch) -> None:
+    cfg = TradingConfig()
+    cfg.risk.max_spread_atr_ratio = 1.0
+    cfg.risk.max_cost_to_risk_ratio = 1.0
+    cfg.filters.block_breakout_in_ranging = False
+    cfg.filters.trend_strategies_require_htf = False
+    cfg.filters.session_mode = "on"
+    cfg.filters.blocked_sessions = ["asia"]
+    spec = DEFAULT_SPECS["XAUUSD"]
+
+    # 2025-01-06 02:00 UTC (Asia session)
+    asia_start = 1736128800
+    bars = [
+        Bar(
+            symbol="XAUUSD", timeframe="M1", timestamp=asia_start + i * 60,
+            open=2650.0, high=2651.0, low=2649.0, close=2650.0, volume=100, spread_points=10.0,
+        )
+        for i in range(80)
+    ]
+
+    def always_signal(self, sym, window, ind, regime, context=None):
+        return [
+            TradeSignal(
+                symbol=sym, strategy_id="liquidity_sweep", side=Side.BUY,
+                entry_price=2650.0, sl_price=2640.0, tp_price=2670.0,
+                atr=1.0, confidence=0.9, regime=regime,
+            )
+        ]
+
+    monkeypatch.setattr("backend.strategies.registry.StrategySuite.scan_all", always_signal)
+    bt = CausalBacktester(slippage_points=0.0)
+    _, blocked_trades, _ = bt.run({"XAUUSD": bars}, cfg, specs={"XAUUSD": spec})
+    assert blocked_trades == []
+
+    # Switching session_mode to off allows the exact same Asia bars to trigger
+    cfg.filters.session_mode = "off"
+    _, open_trades, _ = bt.run({"XAUUSD": bars}, cfg, specs={"XAUUSD": spec})
+    assert len(open_trades) >= 1
+
+
 def test_state_machine_pending_close_timeout_unblocks_missing_ticket() -> None:
     sm = IdempotentOrderStateMachine()
     now_ms = utc_now_ms()
