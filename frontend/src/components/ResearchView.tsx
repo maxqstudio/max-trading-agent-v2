@@ -169,11 +169,33 @@ const fmt = (v: number | null | undefined, d = 4) =>
 const fmtPct = (v: number | null | undefined, d = 1) =>
   v == null || !Number.isFinite(v) ? '—' : `${(v * 100).toFixed(d)}%`;
 
+const WINDOW_STORAGE_KEY = 'max_agent_calibration_window_bars';
+const VALID_WINDOWS = new Set([3000, 10080, 20160, 40320]);
+
+function loadSavedWindowBars(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(WINDOW_STORAGE_KEY));
+    if (VALID_WINDOWS.has(raw)) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 20160;
+}
+
 export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
   const [status, setStatus] = useState<ResearchStatus | null>(null);
   const [evo, setEvo] = useState<any>(null);
-  const [windowBars, setWindowBars] = useState<number>(20160);
+  const [windowBars, setWindowBars] = useState<number>(loadSavedWindowBars);
   const [dryRun, setDryRun] = useState<boolean>(false);
+
+  const selectWindowBars = (val: number) => {
+    setWindowBars(val);
+    try {
+      window.localStorage.setItem(WINDOW_STORAGE_KEY, String(val));
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [busy, setBusy] = useState<boolean>(false);
   const [pollError, setPollError] = useState('');
   const [uploading, setUploading] = useState<boolean>(false);
@@ -281,21 +303,21 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
       {/* Header & Training Controls */}
       <div className="cockpit-card rounded-lg p-3.5 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-0.5">
+          <div className="space-y-0.5 min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <FlaskConical className="w-4 h-4 text-[#06B6D4]" />
+              <FlaskConical className="w-4 h-4 text-[#06B6D4] shrink-0" />
               <h2 className="text-sm font-bold">Calibration &amp; Training Lab — Daily ML + DL Auto-Calibration</h2>
             </div>
-            <p className="text-xs text-[#8A9BB5]">
+            <p className="text-xs text-[#8A9BB5] leading-relaxed">
               Strategy parameters stay frozen to prevent overfitting. Replay closed M1 bars and weighted Paper / MT5 outcomes;
               DL &amp; ML models that pass the OOS loss / Brier gate activate automatically with 1-click snapshot rollback.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <select
               value={displayedWindow}
-              onChange={(e) => setWindowBars(Number(e.target.value))}
+              onChange={(e) => selectWindowBars(Number(e.target.value))}
               disabled={running}
               className="mono text-xs font-semibold px-2.5 py-1.5 rounded-md cockpit-sub border border-[#1F2D45] cursor-pointer focus:outline-none"
               title="Maximum M1 bars per symbol used for training + purged OOS evaluation"

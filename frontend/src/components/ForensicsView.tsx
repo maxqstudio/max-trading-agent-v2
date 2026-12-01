@@ -5,10 +5,16 @@ import { human, humanText } from '../labels';
 
 export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
   const [mode, setMode] = useState('ALL');
-  const [sym, setSym] = useState('ALL');
+  const [sym, setSym] = useState(symbols.length === 1 ? symbols[0] : 'ALL');
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [heatmap, setHeatmap] = useState<any[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (symbols.length === 1 && sym !== symbols[0]) {
+      setSym(symbols[0]);
+    }
+  }, [symbols, sym]);
 
   useEffect(() => {
     let alive = true;
@@ -48,12 +54,14 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
               <option value="FULL">Full Entry</option>
               <option value="VETO">Full Entry + LLM</option>
             </select>
-            <select value={sym} onChange={(e) => setSym(e.target.value)} className="px-2.5 py-1 rounded cockpit-sub mono">
-              <option value="ALL">All Pairs</option>
-              {symbols.map((s) => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-            </select>
+            {symbols.length > 1 && (
+              <select value={sym} onChange={(e) => setSym(e.target.value)} className="px-2.5 py-1 rounded cockpit-sub mono">
+                <option value="ALL">All Pairs</option>
+                {symbols.map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            )}
           </div>
         </div>
 

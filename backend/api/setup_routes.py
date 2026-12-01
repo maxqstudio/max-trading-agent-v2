@@ -157,12 +157,19 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
     def supervisor_view() -> dict[str, Any]:
         return {**orch.config.supervisor.model_dump(), "status": orch.supervisor.status()}
 
+    def active_symbols() -> list[str]:
+        return (
+            list(orch.config.instruments.entry_symbols)
+            if orch.config.instruments.entry_symbols is not None
+            else list(orch.config.instruments.symbols)
+        )
+
     def mt5_view() -> dict[str, Any]:
         return {
             "bridge_connected": bool(orch.last_bridge_sync_ms) and orch.get_live_state_snapshot()["bridge_connected"],
             "bridge_url": "http://127.0.0.1:8765/api/bridge/sync",
             "bridge_token_masked": _mask(orch.env.bridge_auth_token),
-            "symbols": list(orch.config.instruments.symbols),
+            "symbols": active_symbols(),
             "account_is_demo": orch.account.is_demo,
             "account_currency": orch.account.currency,
         }
@@ -171,7 +178,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
         p = orch.config.paper
         return {
             "manual": {"commission_per_lot": p.commission_per_lot, "slippage_points": p.slippage_points},
-            "symbols": [orch.paper_costs(s) for s in orch.config.instruments.symbols],
+            "symbols": [orch.paper_costs(s) for s in active_symbols()],
         }
 
     def safety_view() -> dict[str, Any]:
