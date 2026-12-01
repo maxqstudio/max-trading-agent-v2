@@ -373,6 +373,14 @@ class TradingOrchestrator:
                 if gov_evs:
                     await self._handle_governor_events(gov_evs)
 
+        if self.config.governor.enabled and self.config.paper.enabled and self.governor.peak_equity <= 0:
+            from backend.engine.paper_cohorts import paper_balance
+
+            self.governor.update_account_equity(
+                paper_balance(self), baseline_equity=self.config.paper.start_equity
+            )
+            await self._save_governor()
+
     def apply_active_config(self, cfg: TradingConfig) -> None:
         self.config = cfg
         self.supervisor.settings = _supervisor_settings(cfg)
@@ -386,6 +394,36 @@ class TradingOrchestrator:
 
     async def _save_governor(self) -> None:
         await self.db.set_kv("governor_state_v1", self.governor.to_dict(), utc_now_ms())
+
+    def _track_governor_shadows(self, signals: list[Any], bar_ts: int, spread_pts: float, spec: SymbolSpec) -> None:
+        """Feed every SHADOW_ONLY strategy signal into Governor's virtual recovery tracker."""
+        if not self.config.governor.enabled or not signals:
+            return
+        sym = signals[0].symbol
+        costs = self.paper_costs(sym)
+        slip_px = costs["slippage_points"] * spec.point
+        comm_px = self._commission_price(sym, spec)
+        tick = self.ticks.get(sym)
+        spread_px = (tick.ask - tick.bid) if (tick and tick.ask > tick.bid) else (spread_pts * spec.point)
+        for s in signals:
+            rec = self.governor.records.get(s.strategy_id)
+            if rec is None or rec.state != "SHADOW_ONLY":
+                continue
+            if tick is not None:
+                px = (tick.ask + slip_px) if s.side == Side.BUY else (tick.bid - slip_px)
+            else:
+                px = (s.entry_price + spread_px + slip_px) if s.side == Side.BUY else (s.entry_price - slip_px)
+            risk_d = abs(px - s.sl_price)
+            comm_r = max(0.01, min(0.35, comm_px / max(risk_d, 1e-12))) if comm_px > 0 else 0.04
+            self.governor.track_shadow_signal(
+                s,
+                px,
+                bar_ts,
+                max_hold_min=self.config.paper.max_hold_min,
+                comm_r=comm_r,
+                spread_px=spread_px,
+                comm_px=comm_px,
+            )
 
     async def _handle_governor_events(self, events: list[dict[str, Any]]) -> None:
         if not events:
@@ -575,9 +613,12 @@ class TradingOrchestrator:
             ev = self.governor.record_trade(tr.strategy_id, tr.pnl_r, now_sec)
             if ev:
                 gov_evs.append(ev)
-            dd_ev = self.governor.update_account_dd(self.account.daily_dd_pct, now_sec)
-            if dd_ev:
-                gov_evs.append(dd_ev)
+            if not self.config.paper.enabled:
+                dd_ev = self.governor.update_account_equity(
+                    self.account.equity, now_sec, baseline_equity=self.account.balance or self.account.equity
+                )
+                if dd_ev:
+                    gov_evs.append(dd_ev)
             await self._save_governor()
             if gov_evs:
                 await self._handle_governor_events(gov_evs)
@@ -619,7 +660,18 @@ class TradingOrchestrator:
                 delta = 3 if tk.bid > prev.bid else (-3 if tk.bid < prev.bid else 0)
                 self.buy_pressure[tk.symbol] = max(18, min(84, cur_p + delta))
             await self._update_paper_positions_on_tick(tk, now_sec)
-            v_evs = self.governor.step_virtual_shadow(tk.symbol, tk.bid, tk.ask, now_sec)
+            tk_spec = self.specs.get(tk.symbol)
+            tk_spread_px = (tk.ask - tk.bid) if tk.ask > tk.bid else (tk.spread_points * (tk_spec.point if tk_spec else 0.0))
+            tk_comm_px = self._commission_price(tk.symbol, tk_spec)
+            v_evs = self.governor.step_virtual_shadow(
+                tk.symbol,
+                tk.bid,
+                tk.ask,
+                now_sec,
+                exit_policy=self._exit_policy(),
+                spread_px=tk_spread_px,
+                comm_px=tk_comm_px,
+            )
             if v_evs:
                 await self._handle_governor_events(v_evs)
 
@@ -776,9 +828,22 @@ class TradingOrchestrator:
             self.active_thought = f"{sym}: paper comparison evaluated; {tracking} portfolios tracking positions"
             return
 
+        self._track_governor_shadows(signals, bar.timestamp, spread_pts, spec)
         entry = evaluate_full_entry(self,sym,signals,bar_list,assess,spec,dl_pred,spread_pts,htf,ichi_m15,prev_day,explore=False)
         frame=await self.start_signal_diagnostic(sym,bar.timestamp,entry,"BROKER")
         best_sig,feat_vec,ml_prob,b_weight=entry["signal"],entry["features"],entry["probability"],entry["weight"]
+        if best_sig is None:
+            if entry.get("governor_block"):
+                code, detail, sig_blk = entry["governor_block"]
+                await self.signal_stage(frame, "RISK", "REJECT", f"{code}: {detail}")
+                self.active_thought = f"{sym} {sig_blk.strategy_id} held by Governor: {detail}"
+                await self._log_decision(
+                    DecisionEvent(
+                        symbol=sym, category="BLOCK", tag=code.replace("_", " "),
+                        strategy_id=sig_blk.strategy_id, side=sig_blk.side.value, message=detail,
+                    )
+                )
+            return
         side_sign = 1.0 if best_sig.side == Side.BUY else -1.0
         entry_ctx = {
             "htf_m15": alignment(side_sign, htf[0]),
@@ -1470,12 +1535,13 @@ class TradingOrchestrator:
         g_ev = self.governor.record_trade(p.strategy_id, r, now_sec)
         if g_ev:
             gov_evs.append(g_ev)
-        full_book = self.paper_books.get("full")
-        if full_book is not None and full_book.day_start > 0:
-            paper_dd = max(0.0, ((full_book.day_start - full_book.equity) / full_book.day_start) * 100.0)
-            dd_ev = self.governor.update_account_dd(paper_dd, now_sec)
-            if dd_ev:
-                gov_evs.append(dd_ev)
+        from backend.engine.paper_cohorts import paper_balance
+
+        dd_ev = self.governor.update_account_equity(
+            paper_balance(self), now_sec, baseline_equity=self.config.paper.start_equity
+        )
+        if dd_ev:
+            gov_evs.append(dd_ev)
         await self._save_governor()
         if gov_evs:
             await self._handle_governor_events(gov_evs)
@@ -1634,6 +1700,9 @@ class TradingOrchestrator:
             await self._save_online_learning()
         await self._save_paper()
         await self._save_arena()
+        self.governor.peak_equity = start
+        self.governor.update_account_equity(start)
+        await self._save_governor()
         await self.db.set_kv("veto_stats", self.veto_stats, now_ms)
         await self.db.set_kv("filter_stats", self.filter_learner.to_dict(), now_ms)
         await self._log_decision(

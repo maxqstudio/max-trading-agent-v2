@@ -15,6 +15,7 @@ from typing import Any
 
 from backend.core.config import GovernorConfig
 from backend.core.models import Side, TradeSignal
+from backend.engine.exit_policy import ProfitLock, evaluate as evaluate_exit
 
 VALID_STRATEGY_STATES = ("ACTIVE", "PROBATION", "SHADOW_ONLY")
 
@@ -98,6 +99,14 @@ class VirtualShadowTrade:
     open_ts: int
     max_hold_sec: int = 14400
     comm_r: float = 0.04
+    initial_sl: float = 0.0
+    mfe_r: float = 0.0
+    spread_px: float = 0.0
+    comm_px: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.initial_sl <= 0:
+            self.initial_sl = self.sl
 
 
 class StatisticalGovernor:
@@ -110,6 +119,8 @@ class StatisticalGovernor:
             self.records[sid] = StrategyGovRecord(strategy_id=sid)
         self.account_state: str = "NORMAL"  # NORMAL | THROTTLED | SHADOW_WATCH
         self.account_dd_pct: float = 0.0
+        self.peak_equity: float = 0.0
+        self.current_equity: float = 0.0
         self.account_state_ts: int = 0
         self.account_reason: str = "Normal equity drawdown"
         self.last_oos_audit_utc: str = ""
@@ -176,6 +187,8 @@ class StatisticalGovernor:
         now_sec: int,
         max_hold_min: int = 240,
         comm_r: float = 0.04,
+        spread_px: float = 0.0,
+        comm_px: float = 0.0,
     ) -> None:
         """Track a virtual trade when a SHADOW_ONLY strategy triggers a signal so recovery is measured 24/7."""
         if not self.config.enabled:
@@ -200,20 +213,50 @@ class StatisticalGovernor:
             open_ts=now_sec,
             max_hold_sec=max(1440, int(max_hold_min) * 60),
             comm_r=comm_r,
+            initial_sl=sig.sl_price,
+            spread_px=spread_px,
+            comm_px=comm_px,
         )
 
-    def step_virtual_shadow(self, symbol: str, bid: float, ask: float, now_sec: int) -> list[dict[str, Any]]:
-        """Close any virtual SHADOW_ONLY trades on SL/TP/timeout and evaluate recovery."""
+    def step_virtual_shadow(
+        self,
+        symbol: str,
+        bid: float,
+        ask: float,
+        now_sec: int,
+        *,
+        exit_policy: ProfitLock | None = None,
+        spread_px: float = 0.0,
+        comm_px: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        """Update ProfitLock on virtual SHADOW_ONLY trades and close on SL/LOCK/TP/timeout."""
         events: list[dict[str, Any]] = []
         to_close: list[tuple[str, float]] = []
         for key, vt in list(self._virtual_open.items()):
             if vt.symbol != symbol:
                 continue
-            px = bid if vt.side == Side.BUY.value else ask
+            side_enum = Side(vt.side)
+            px = bid if side_enum == Side.BUY else ask
             if px <= 0:
                 continue
-            hit_sl = (vt.side == Side.BUY.value and px <= vt.sl) or (vt.side == Side.SELL.value and px >= vt.sl)
-            hit_tp = (vt.side == Side.BUY.value and px >= vt.tp) or (vt.side == Side.SELL.value and px <= vt.tp)
+            cur_r = ((px - vt.entry_price) if side_enum == Side.BUY else (vt.entry_price - px)) / max(vt.risk_dist, 1e-12)
+            vt.mfe_r = max(vt.mfe_r, cur_r)
+            if exit_policy is not None:
+                action, new_sl = evaluate_exit(
+                    exit_policy,
+                    side=side_enum,
+                    entry=vt.entry_price,
+                    risk=vt.risk_dist,
+                    price=px,
+                    peak_r=vt.mfe_r,
+                    sl=vt.sl,
+                    spread_px=spread_px if spread_px > 0 else vt.spread_px,
+                    commission_px=comm_px if comm_px > 0 else vt.comm_px,
+                )
+                if action == "MOVE_SL":
+                    vt.sl = new_sl
+            hit_sl = (side_enum == Side.BUY and px <= vt.sl) or (side_enum == Side.SELL and px >= vt.sl)
+            hit_tp = (side_enum == Side.BUY and px >= vt.tp) or (side_enum == Side.SELL and px <= vt.tp)
             timed_out = (now_sec - vt.open_ts) >= vt.max_hold_sec
             if hit_sl:
                 exit_px = vt.sl
@@ -223,7 +266,7 @@ class StatisticalGovernor:
                 exit_px = px
             else:
                 continue
-            raw_r = ((exit_px - vt.entry_price) / vt.risk_dist) if vt.side == Side.BUY.value else ((vt.entry_price - exit_px) / vt.risk_dist)
+            raw_r = ((exit_px - vt.entry_price) / vt.risk_dist) if side_enum == Side.BUY else ((vt.entry_price - exit_px) / vt.risk_dist)
             to_close.append((key, raw_r - vt.comm_r))
         for key, net_r in to_close:
             vt = self._virtual_open.pop(key, None)
@@ -379,6 +422,25 @@ class StatisticalGovernor:
                 transitions.append(self._push_event(sid, old, rec.state, rec.last_reason, ts, stats))
         return transitions
 
+    def update_account_equity(
+        self,
+        equity: float,
+        now_sec: int | None = None,
+        *,
+        baseline_equity: float = 0.0,
+    ) -> dict[str, Any] | None:
+        """Track monotonic peak equity (never resets at 00:00 UTC) and update DD brake."""
+        eq = float(equity)
+        if eq <= 0:
+            return None
+        if self.peak_equity <= 0:
+            self.peak_equity = max(eq, float(baseline_equity))
+        else:
+            self.peak_equity = max(self.peak_equity, eq)
+        self.current_equity = round(eq, 2)
+        dd_pct = max(0.0, ((self.peak_equity - eq) / self.peak_equity) * 100.0)
+        return self.update_account_dd(dd_pct, now_sec)
+
     def update_account_dd(self, rolling_dd_pct: float, now_sec: int | None = None) -> dict[str, Any] | None:
         """Update account-level DD brake: NORMAL -> THROTTLED (50%) -> SHADOW_WATCH (0%)."""
         ts = int(now_sec if now_sec is not None else time.time())
@@ -435,6 +497,8 @@ class StatisticalGovernor:
             rec.last_reason = "Reset to ACTIVE by operator"
         self.account_state = "NORMAL"
         self.account_state_ts = ts
+        self.account_dd_pct = 0.0
+        self.peak_equity = self.current_equity if self.current_equity > 0 else 0.0
         self.account_reason = "Reset to NORMAL by operator"
         self._virtual_open.clear()
         self._push_event("GOVERNOR", "RESET", "ACTIVE", "All strategies & risk throttle reset by operator", ts)
@@ -445,6 +509,8 @@ class StatisticalGovernor:
         return {
             "account_state": self.account_state,
             "account_dd_pct": self.account_dd_pct,
+            "peak_equity": round(self.peak_equity, 2),
+            "current_equity": round(self.current_equity, 2),
             "account_state_ts": self.account_state_ts,
             "account_reason": self.account_reason,
             "last_oos_audit_utc": self.last_oos_audit_utc,
@@ -459,6 +525,8 @@ class StatisticalGovernor:
         if st in ("NORMAL", "THROTTLED", "SHADOW_WATCH"):
             self.account_state = st
         self.account_dd_pct = float(data.get("account_dd_pct", 0.0))
+        self.peak_equity = float(data.get("peak_equity", 0.0))
+        self.current_equity = float(data.get("current_equity", 0.0))
         self.account_state_ts = int(data.get("account_state_ts", 0))
         self.account_reason = str(data.get("account_reason", "Normal equity drawdown"))
         self.last_oos_audit_utc = str(data.get("last_oos_audit_utc", ""))

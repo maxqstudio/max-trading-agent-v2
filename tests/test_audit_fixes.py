@@ -344,6 +344,8 @@ def test_mql5_bridge_commits_only_after_http_200_and_handles_3digit_gold() -> No
     assert "g_pendingAckCount = nAcks;" in build_fn
     assert "EffectiveMaxSpreadPoints(" in ea
     assert "HardMaxSpreadPoints * 10.0" in ea
+    # CLOSE, PARTIAL_CLOSE, and MODIFY must all ACK on missing ticket
+    assert ea.count('"Ticket not found"') >= 3
 
 
 def test_backtester_enforces_session_and_htf_filters_when_on(monkeypatch) -> None:

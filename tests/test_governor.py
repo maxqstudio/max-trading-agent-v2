@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.api.routes import create_app
-from backend.core.config import EnvSettings, GovernorConfig, load_trading_config
+from backend.core.config import EnvSettings, GovernorConfig, TradingConfig, load_trading_config
 from backend.core.models import MarketRegime, Side, TradeSignal
 from backend.engine.governor import StatisticalGovernor
 from backend.engine.orchestrator import TradingOrchestrator
@@ -177,3 +177,84 @@ def test_governor_auto_evaluates_unseen_oos_audit_on_startup_once(tmp_path: Path
             await db.close()
 
     asyncio.run(_run())
+
+
+def test_governor_shadow_only_never_steals_active_slot_and_uses_profit_lock(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from backend.core.models import Bar, DLPrediction, TickSnapshot
+    from backend.engine.exit_policy import ProfitLock
+    from backend.engine.paper_cohorts import scan_cohorts
+    from backend.features.indicators import compute_indicator_snapshot
+
+    cfg = TradingConfig()
+    cfg.app.database_path = str(tmp_path / "slot.db")
+    cfg.app.snapshots_dir = str(tmp_path / "snaps")
+    cfg.app.kill_switch_path = str(tmp_path / "kill.json")
+    cfg.shields.news_blackout_enabled = False
+    cfg.shields.rollover_blackout_enabled = False
+    cfg.risk.max_cost_to_risk_ratio = 0.5
+    cfg.filters.block_breakout_in_ranging = False
+    db = Database(cfg.app.database_path)
+    orch = TradingOrchestrator(cfg, EnvSettings(_env_file=None), db, llm_router=LLMRouter(resolved=[]))
+    orch.ticks["XAUUSD"] = TickSnapshot(symbol="XAUUSD", bid=2650.0, ask=2650.1, spread_points=10)
+    orch.governor.force_strategy_state("tick_imbalance", "SHADOW_ONLY", now_sec=1_700_000_000)
+
+    bars = [Bar(symbol="XAUUSD", timestamp=1736150400 + i * 60, open=2650.0, high=2651.0, low=2649.0, close=2650.0) for i in range(80)]
+    assess = SimpleNamespace(regime=MarketRegime.TRENDING_BULL, indicators=compute_indicator_snapshot(bars))
+    shadow_sig = TradeSignal(
+        symbol="XAUUSD", strategy_id="tick_imbalance", side=Side.BUY,
+        entry_price=2650.1, sl_price=2640.1, tp_price=2670.1, atr=2.0, confidence=0.95, regime=MarketRegime.TRENDING_BULL,
+    )
+    active_sig = TradeSignal(
+        symbol="XAUUSD", strategy_id="ema_vwap_pullback", side=Side.BUY,
+        entry_price=2650.1, sl_price=2640.1, tp_price=2670.1, atr=2.0, confidence=0.60, regime=MarketRegime.TRENDING_BULL,
+    )
+
+    async def _run() -> None:
+        await db.connect()
+        try:
+            await scan_cohorts(
+                orch, "XAUUSD", signals=[shadow_sig, active_sig], bars=bars, assess=assess,
+                spec=orch.specs["XAUUSD"], dl=DLPrediction(prob_up=0.7, prob_down=0.2, prob_flat=0.1),
+                spread_pts=10.0, htf=(1, 1), ichi=2, previous_day=None,
+            )
+            # Active strategy wins the paper slot even though SHADOW_ONLY signal had higher raw confidence
+            positions = orch.paper_snapshot()["positions"]
+            assert len(positions) == 1
+            assert positions[0]["strategy_id"] == "ema_vwap_pullback"
+            # SHADOW_ONLY strategy is simultaneously tracked in virtual recovery
+            assert "XAUUSD:tick_imbalance" in orch.governor._virtual_open
+
+            # Virtual shadow must apply ProfitLock (BE at +0.85R -> +0.08R offset)
+            lock = ProfitLock(be_at_r=0.85, be_offset_r=0.08, trail_start_r=1.25, trail_dist_r=0.55)
+            orch.governor.step_virtual_shadow("XAUUSD", bid=2660.1, ask=2660.2, now_sec=1_700_000_120, exit_policy=lock)
+            vt = orch.governor._virtual_open["XAUUSD:tick_imbalance"]
+            assert vt.sl > vt.entry_price
+            # Retracing back to breakeven lock closes at positive R (not -1.0R SL)
+            orch.governor.step_virtual_shadow("XAUUSD", bid=2650.2, ask=2650.3, now_sec=1_700_000_180, exit_policy=lock)
+            assert "XAUUSD:tick_imbalance" not in orch.governor._virtual_open
+            assert orch.governor.records["tick_imbalance"].shadow_rs[-1] > 0.0
+        finally:
+            await orch.stop_background_tasks()
+            await db.close()
+
+    asyncio.run(_run())
+
+
+def test_governor_peak_equity_persists_without_midnight_reset() -> None:
+    gov = StatisticalGovernor(
+        GovernorConfig(throttle_dd_pct=3.0, shadow_watch_dd_pct=6.0, throttle_recover_dd_pct=1.5),
+        ["ema_vwap_pullback"],
+    )
+    gov.update_account_equity(10000.0, 1000, baseline_equity=10000.0)
+    ev = gov.update_account_equity(9650.0, 2000, baseline_equity=10000.0)
+    assert ev is not None and ev["new_state"] == "THROTTLED"
+    assert gov.peak_equity == 10000.0
+    # Simulated next day with still unrecovered equity (9660) MUST remain THROTTLED
+    assert gov.update_account_equity(9660.0, 90000, baseline_equity=10000.0) is None
+    assert gov.account_state == "THROTTLED"
+    assert gov.account_dd_pct == 3.4
+    # Only recovers when equity climbs back within <= 1.5% of true peak (9880 -> 1.2% DD)
+    rec_ev = gov.update_account_equity(9880.0, 95000, baseline_equity=10000.0)
+    assert rec_ev is not None and rec_ev["new_state"] == "NORMAL"

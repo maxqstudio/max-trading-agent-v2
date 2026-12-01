@@ -32,17 +32,22 @@ def paper_versions(name):
 
 def evaluate_full_entry(orch,symbol,signals,bars,assess,spec,dl,spread_pts,htf,ichi,previous_day,explore=False):
     candidates=[dict(strategy=s.strategy_id,side=s.side.value,confidence=s.confidence) for s in signals]
-    if not signals:
-        return dict(signal=None,features=None,probability=None,cutoff=None,weight=0.,dl=dl,candidates=candidates)
+    allowed=[s for s in signals if orch.governor.allow_main_entry(s.strategy_id)[0]]
+    gov_block=None
+    if signals and not allowed:
+        _,code,detail=orch.governor.allow_main_entry(signals[0].strategy_id)
+        gov_block=(code,detail,signals[0])
+    if not allowed:
+        return dict(signal=None,features=None,probability=None,cutoff=None,weight=0.,dl=dl,candidates=candidates,governor_block=gov_block)
     bandit=orch.bandit if explore else deepcopy(orch.bandit)
     weights=bandit.get_weights(symbol,assess.regime,explore=explore)
-    signal=max(signals,key=lambda s:s.confidence*(.5+weights.get(s.strategy_id,.25)))
+    signal=max(allowed,key=lambda s:s.confidence*(.5+weights.get(s.strategy_id,.25)))
     features=extract_meta_features(signal,assess.indicators,spread_pts*spec.point,dl,bars[-1].timestamp,
         htf=htf,server_offset_sec=orch.server_offset_sec,structure=structure_context(bars,ichi,previous_day))
     probability=orch.ml_labeler.predict_win_probability(features) if orch.ml_labeler.trained else None
     rr=abs(signal.tp_price-signal.entry_price)/max(abs(signal.entry_price-signal.sl_price),spec.point)
     return dict(signal=signal,features=features,probability=probability,cutoff=effective_ml_cutoff(orch.config.ai.ml_min_probability,rr),
-        weight=weights.get(signal.strategy_id,.25),dl=dl,candidates=candidates)
+        weight=weights.get(signal.strategy_id,.25),dl=dl,candidates=candidates,governor_block=None)
 
 
 def paper_balance(orch):
@@ -122,10 +127,16 @@ async def scan_cohorts(orch,symbol,*,signals,bars,assess,spec,dl,spread_pts,htf,
     if ledger.scanned.get(symbol)==bars[-1].timestamp:return
     if abs(utc_now_ms()-tick.timestamp_ms)>15000:return
     ledger.scanned[symbol]=bars[-1].timestamp
+    if signals:
+        orch._track_governor_shadows(signals,bars[-1].timestamp,spread_pts,spec)
     entry=evaluate_full_entry(orch,symbol,signals,bars,assess,spec,dl,spread_pts,htf,ichi,previous_day,explore=True)
     frame=await orch.start_signal_diagnostic(symbol,bars[-1].timestamp,entry,"PAPER")
     signal=entry["signal"]
     if signal is None:
+        if entry.get("governor_block"):
+            code,detail,_=entry["governor_block"]
+            await orch.signal_stage(frame,"RISK","REJECT",f"{code}: {detail}")
+            await explain(orch,"full",symbol,code,detail)
         await orch._save_paper()
         return
     probability=entry["probability"] if orch.ml_labeler.trained else .5

@@ -4,7 +4,7 @@
 //| Zero-DLL Local HTTP/JSON Bridge + Independent Hard Risk Guard    |
 //+------------------------------------------------------------------+
 #property copyright "Max Trading Agent v2"
-#property version   "2.23"
+#property version   "2.24"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -308,6 +308,8 @@ void ExecuteCommand(const string obj) {
          } else {
             PushAck(cid, "REJECTED", ticket, 0.0, 0.0, 0.0, 0, "Volume too small for partial close");
          }
+      } else {
+         PushAck(cid, "REJECTED", ticket, 0.0, 0.0, 0.0, 0, "Ticket not found");
       }
       return;
    }
@@ -318,6 +320,8 @@ void ExecuteCommand(const string obj) {
          int digs = (int)SymbolInfoInteger(psym, SYMBOL_DIGITS);
          bool ok = g_trade.PositionModify(ticket, NormalizeDouble(sl, digs), NormalizeDouble(tp, digs));
          PushAck(cid, ok ? "FILLED" : "REJECTED", ticket, 0.0, 0.0, 0.0, (int)g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
+      } else {
+         PushAck(cid, "REJECTED", ticket, 0.0, 0.0, 0.0, 0, "Ticket not found");
       }
       return;
    }
