@@ -132,3 +132,48 @@ def test_governor_api_oos_eval_override_and_persistence(tmp_path: Path, monkeypa
         assert r3.status_code == 200
         assert r3.json()["config"]["cooldown_hours"] == 72
         assert "cooldown_hours: 72" in (tmp_path / "config" / "local.yaml").read_text()
+
+
+def test_governor_auto_evaluates_unseen_oos_audit_on_startup_once(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from backend.core.models import utc_now_ms
+
+    monkeypatch.chdir(tmp_path)
+    cfg = load_trading_config(Path(__file__).resolve().parent.parent / "config" / "default.yaml", local_path=None)
+    cfg.app.database_path = str(tmp_path / "boot_gov.db")
+    cfg.app.snapshots_dir = str(tmp_path / "snaps")
+    cfg.app.kill_switch_path = str(tmp_path / "kill.json")
+    env = EnvSettings(bridge_auth_token="b" * 32, control_api_token="c" * 32, _env_file=None)
+    db = Database(cfg.app.database_path)
+
+    async def _run() -> None:
+        await db.connect()
+        try:
+            await db.set_kv(
+                "last_research_audit",
+                {
+                    "generated_utc": "2026-12-01 15:21:14 UTC",
+                    "oos_backtest": {
+                        "by_strategy": [
+                            {"group": "tick_imbalance", "total_trades": 180, "win_rate": 0.40, "profit_factor": 0.67, "expectancy_r": -0.21, "max_drawdown_pct": 25.0},
+                        ]
+                    },
+                },
+                utc_now_ms(),
+            )
+            orch1 = TradingOrchestrator(cfg, env, db, llm_router=LLMRouter(resolved=[]))
+            await orch1.initialize_from_storage()
+            assert orch1.governor.records["tick_imbalance"].state == "SHADOW_ONLY"
+            assert orch1.governor.last_oos_audit_utc == "2026-12-01 15:21:14 UTC"
+
+            # Manual override back to ACTIVE must survive next restart for the same audit_utc
+            orch1.governor.force_strategy_state("tick_imbalance", "ACTIVE")
+            await orch1._save_governor()
+
+            orch2 = TradingOrchestrator(cfg, env, db, llm_router=LLMRouter(resolved=[]))
+            await orch2.initialize_from_storage()
+            assert orch2.governor.records["tick_imbalance"].state == "ACTIVE"
+        finally:
+            await db.close()
+
+    asyncio.run(_run())

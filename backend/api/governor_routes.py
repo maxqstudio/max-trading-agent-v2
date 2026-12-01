@@ -63,7 +63,7 @@ def register_governor_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
         by_strat = ((audit or {}).get("oos_backtest") or {}).get("by_strategy") or []
         if not by_strat:
             raise HTTPException(status_code=400, detail="No OOS audit found yet — run Calibrate & Audit first")
-        evs = orch.governor.evaluate_from_oos(by_strat)
+        evs = orch.governor.evaluate_from_oos(by_strat, audit_utc=str((audit or {}).get("generated_utc") or ""))
         await orch._save_governor()
         if evs:
             await orch._handle_governor_events(evs)
