@@ -286,6 +286,10 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             book.day_start=round(book.day_start+delta,2)
         save_local_config("paper",orch.config.paper.model_dump())
         await orch._save_paper()
+        if orch.governor.peak_equity > 0:
+            orch.governor.peak_equity = max(req.start_equity, orch.governor.peak_equity + delta)
+            orch.governor.update_account_equity(orch.governor.current_equity + delta if orch.governor.current_equity > 0 else req.start_equity)
+            await orch._save_governor()
         return {"start_equity":orch.config.paper.start_equity}
 
     @api.put("/setup/costs")

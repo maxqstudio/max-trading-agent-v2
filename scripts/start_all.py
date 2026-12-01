@@ -7,13 +7,17 @@ stays impossible unless ALLOW_LIVE_TRADING=true is set in .env by hand.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 from pathlib import Path
 
@@ -153,9 +157,46 @@ def already_set_up() -> bool:
     )
 
 
+def _check_existing_server(url: str) -> str:
+    """Return 'agent' if Max Trading Agent is already listening, 'busy' if another app holds the port, else ''."""
+    try:
+        with urllib.request.urlopen(f"{url}/api/health", timeout=1.5) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                if isinstance(payload, dict) and "version" in payload:
+                    return "agent"
+            return "busy"
+    except urllib.error.HTTPError:
+        return "busy"
+    except Exception:
+        host_port = url.replace("http://", "").replace("https://", "").split("/", 1)[0]
+        host, _, port_s = host_port.partition(":")
+        try:
+            with socket.create_connection((host or "127.0.0.1", int(port_s or 8765)), timeout=0.6):
+                return "busy"
+        except OSError:
+            return ""
+
+
 def launch(py: Path, sim: bool) -> int:
     live = env_value("ALLOW_LIVE_TRADING").lower() == "true"
     token = env_value("CONTROL_API_TOKEN")
+    open_url = f"{URL}/#token={token}" if token else URL
+
+    existing = _check_existing_server(URL)
+    if existing == "agent":
+        if token:
+            copy_to_clipboard(token)
+        print(f"\n  [OK] Max Trading Agent v2 is already running at {URL}.")
+        print("       Close the existing window first if you want a clean restart.")
+        print(f"       Opening dashboard: {URL}\n")
+        webbrowser.open(open_url)
+        return 0
+    if existing == "busy":
+        print(f"\n  [ERROR] Port 8765 on {URL} is already used by another program.")
+        print("          Stop that program or set API_PORT in .env before starting.\n")
+        return 1
+
     print("\n" + "-" * 64)
     print(f"  Mode        : {'SIMULATOR' if sim else 'MT5 BRIDGE (paper / SHADOW_ONLY until you change it in the dashboard)'}")
     print(f"  Real money  : {'ALLOWED in .env (careful!)' if live else 'LOCKED (ALLOW_LIVE_TRADING=false)'}")
@@ -172,7 +213,6 @@ def launch(py: Path, sim: bool) -> int:
     print("-" * 64 + "\n")
 
     # The token rides in the URL fragment (never sent to the server); the dashboard saves it.
-    open_url = f"{URL}/#token={token}" if token else URL
     threading.Timer(3.0, lambda: webbrowser.open(open_url)).start()
     cmd = [str(py), "-m", "backend.main"] + (["--sim"] if sim else [])
     try:
