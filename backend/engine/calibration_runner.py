@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from backend.core.models import DecisionEvent, TradingMode, utc_now_ms
 from backend.evolution.optimizer import evaluate_calibration_safety
 from backend.evolution.pretrain import build_training_audit, parse_mt5_csv_text
+from backend.features.timeframe import normalize_timeframe, resample_m1_bars, timeframe_minutes, timeframe_profile
 
 if TYPE_CHECKING:
     from backend.engine.orchestrator import TradingOrchestrator
@@ -45,12 +46,27 @@ async def run_calibration_cycle(
     outcome = "completed"
     try:
         limit = max(300 if research else 600, window_bars or orch.config.evolution.train_window_bars)
-        bars_map = await orch._training_bars(limit)
-        if not bars_map:
+        raw_bars_map = await orch._training_bars(limit)
+        if not raw_bars_map:
             outcome = "insufficient_bars"
             return {"status": "insufficient_bars", "message": "Need at least 120 closed M1 bars per symbol"}
 
         config = orch.config
+        tf = normalize_timeframe(config.instruments.primary_timeframe)
+        tf_min = timeframe_minutes(tf)
+        bars_map = (
+            {
+                sym: resampled
+                for sym, blist in raw_bars_map.items()
+                if len(resampled := resample_m1_bars(blist, tf)) >= 120
+            }
+            if tf != "M1"
+            else raw_bars_map
+        )
+        if not bars_map:
+            outcome = "insufficient_bars"
+            return {"status": "insufficient_bars", "message": f"Need at least 120 closed {tf} bars (~{120 * tf_min} M1 bars) per symbol"}
+        eff_window = max(120, limit // tf_min)
         champion_version = orch.gate.active_snapshot.version_id
         champion_trained_until_ts = orch.gate.active_snapshot.trained_until_ts
         champion_dl, champion_ml = orch.dl_net, orch.ml_labeler
@@ -117,6 +133,7 @@ async def run_calibration_cycle(
                         wfo.champion_oos,
                         champion_trained=bool(champion_dl.trained or champion_ml.trained),
                         max_dd_cap=config.evolution.oos_max_drawdown_pct,
+                        min_eval_trades=timeframe_profile(tf)["min_oos_eval_trades"],
                     )
                     if not safe_ok:
                         calibration_status = "OOS_REGRESSION_BLOCKED"
@@ -175,7 +192,7 @@ async def run_calibration_cycle(
                 champion_dl=champion_dl,
                 champion_ml=champion_ml,
                 server_offset_sec=offset,
-                window_bars=limit,
+                window_bars=eff_window,
                 dry_run=dry_run,
                 challenger_status=calibration_status,
             )

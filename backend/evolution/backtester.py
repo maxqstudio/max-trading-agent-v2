@@ -24,6 +24,7 @@ from backend.features.structure import structure_context
 from backend.features.htf import alignment, htf_bias_series, session_of
 from backend.features.ichimoku import score_bucket
 from backend.features.regime import classify_regime
+from backend.features.timeframe import htf_group_bars, infer_bar_minutes, normalize_timeframe
 from backend.risk.manager import DEFAULT_SPECS
 from backend.strategies.registry import StrategySuite
 
@@ -75,11 +76,17 @@ class CausalBacktester:
             if len(bars) < 60:
                 continue
             spec = sym_specs.get(symbol, DEFAULT_SPECS["XAUUSD"])
-            # Higher-timeframe direction known at each bar (completed M15/H1 bars only).
-            m15_bias = htf_bias_series(bars, 15)
-            h1_bias = htf_bias_series(bars, 60)
-            ichi_m15 = ichimoku.htf_score_series(bars, 15)
+            bar_tf = bars[0].timeframe if len(bars) else "M1"
+            bar_min = infer_bar_minutes(bars)
+            eff_tf = "M15" if bar_min >= 15 else ("M5" if bar_min >= 5 else normalize_timeframe(bar_tf))
+            m15_g, h1_g = htf_group_bars(eff_tf)
+            # Higher-timeframe direction known at each bar (completed HTF bars only).
+            m15_bias = htf_bias_series(bars, m15_g)
+            h1_bias = htf_bias_series(bars, h1_g)
+            ichi_m15 = ichimoku.htf_score_series(bars, m15_g)
             prev_days = prev_day_series(bars)
+            min_hold_bars = 24 if bar_min == 1 else 16
+            max_hold_bars = max(min_hold_bars, min(240, math.ceil(int(config.paper.max_hold_min) / max(1, bar_min))))
             i = 48
             while i < len(bars) - 2:
                 # Indicators only look back a few hundred bars (the live engine keeps 600), so a
@@ -168,8 +175,7 @@ class CausalBacktester:
                     sl = entry + risk_dist
                     tp = entry - max(best_sig.entry_price - best_sig.tp_price, risk_dist * config.risk.min_rr_ratio)
 
-                # Simulate forward bar-by-bar lifecycle matching paper max_hold_min (clamped 24..240 M1 bars)
-                max_hold_bars = max(24, min(240, int(config.paper.max_hold_min)))
+                # Simulate forward bar-by-bar lifecycle matching paper max_hold_min scaled to bar duration
                 cur_sl = sl
                 mae_r = 0.0
                 mfe_r = 0.0

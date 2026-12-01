@@ -18,6 +18,7 @@ from backend.core.models import BacktestMetrics, Bar, TradeRecord
 from backend.evolution.meta_labeler import CalibratedMetaLabeler
 from backend.evolution.optimizer import WFOResult
 from backend.evolution.sequence_net import SequenceConvNet
+from backend.features.timeframe import timeframe_profile
 
 
 @dataclass(slots=True)
@@ -313,17 +314,20 @@ def diagnose_overfitting(
     ml_train_brier: float | None,
     ml_oos_brier: float | None,
     calibration_error: float | None,
+    *,
+    primary_timeframe: str = "M1",
 ) -> list[str]:
     del server_offset_sec
     warnings: list[str] = []
+    min_oos_warn = timeframe_profile(primary_timeframe)["min_oos_warn_setups"]
     short_symbols = []
     for symbol, bars in bars_by_symbol.items():
         if len(bars) > 1 and (max(b.timestamp for b in bars) - min(b.timestamp for b in bars)) / 86400.0 < 7.0:
             short_symbols.append(symbol)
     if short_symbols:
         warnings.append("rentang data < 7 hari untuk: " + ", ".join(short_symbols))
-    if ml_oos_count < 100:
-        warnings.append(f"setup OOS < 100 ({ml_oos_count})")
+    if ml_oos_count < min_oos_warn:
+        warnings.append(f"setup OOS < {min_oos_warn} ({ml_oos_count})")
     train_loss = dl_summary.get("train_loss")
     oos_loss = (dl_candidate_oos or {}).get("loss")
     if train_loss is not None and oos_loss is not None and train_loss > 0 and oos_loss - train_loss > max(0.15, train_loss * 0.35):
@@ -343,11 +347,13 @@ def format_audit_markdown(audit: dict[str, Any]) -> str:
     bt = audit.get("oos_backtest", {})
     warnings = audit.get("warnings", [])
 
+    tf_lbl = str(audit.get("primary_timeframe") or "M1")
     lines = [
         "# Scientist Overfitting & Calibration Audit Report",
         "",
         f"- Generated: {audit.get('generated_utc', '')}",
-        f"- Data window limit: {int(audit.get('window_bars', 0)):,} M1 bars per symbol",
+        f"- Primary timeframe: **{tf_lbl}**",
+        f"- Data window limit: {int(audit.get('window_bars', 0)):,} {tf_lbl} bars per symbol",
         f"- Server offset: {int(audit.get('server_offset_sec', 0)):+d} seconds (broker server minus UTC)",
         f"- Mode: {audit.get('mode_label', 'TRAIN / SAVE GATED')}",
         "",
@@ -518,6 +524,7 @@ def build_training_audit(
         ml_train_brier,
         ml_candidate_brier,
         calibration_error,
+        primary_timeframe=getattr(config.instruments, "primary_timeframe", "M1"),
     )
 
     coverage_rows: list[dict[str, Any]] = []
@@ -541,6 +548,7 @@ def build_training_audit(
     mode_label = "DRY RUN" if dry_run else "DAILY MODEL CALIBRATION"
     audit: dict[str, Any] = {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "primary_timeframe": getattr(config.instruments, "primary_timeframe", "M1"),
         "window_bars": eff_window,
         "server_offset_sec": int(server_offset_sec),
         "dry_run": bool(dry_run),

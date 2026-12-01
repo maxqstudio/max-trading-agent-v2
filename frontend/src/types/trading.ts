@@ -151,6 +151,7 @@ export interface EquityPoint {
 export interface LiveStateSnapshot {
   server_time_ms: number;
   trading_mode: string;
+  primary_timeframe?: 'M1' | 'M5' | 'M15';
   champion_version: string;
   auto_promote: boolean;
   paused: boolean;
