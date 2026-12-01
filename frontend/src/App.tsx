@@ -16,6 +16,7 @@ import { api, useLiveTelemetry } from './api/client';
 import { SignalDiagnostics } from './components/SignalDiagnostics';
 import { BrainView } from './components/BrainView';
 import { ForensicsView } from './components/ForensicsView';
+import { GovernorView } from './components/GovernorView';
 import { KillSwitchModal } from './components/KillSwitchModal';
 import { LiveCandleChart, toChartPosition } from './components/LiveCandleChart';
 import { LiveStatusStrip } from './components/LiveStatusStrip';
@@ -30,7 +31,7 @@ import { BullishLogo } from './components/BullishLogo';
 import { human, humanText } from './labels';
 
 type TabId = 'cockpit' | 'ai' | 'analytics' | 'settings';
-type AiSubTab = 'brain' | 'lab';
+type AiSubTab = 'brain' | 'lab' | 'governor';
 type AnalyticsSubTab = 'report' | 'journal';
 type SettingsSubTab = 'risk_exits' | 'strategies_filters' | 'ai_llm' | 'broker_paper';
 
@@ -536,18 +537,19 @@ export default function App() {
                 items={[
                   { id: 'brain', label: 'Live Brain & Signals' },
                   { id: 'lab', label: 'Calibration & Training Lab' },
+                  { id: 'governor', label: 'Strategy Governor' },
                 ]}
                 active={aiSub}
                 onSelect={setAiSub}
               />
-              {aiSub === 'brain' ? (
+              {aiSub === 'brain' && (
                 <div className="space-y-3">
                   <BrainView symbols={symbols} />
                   <SignalDiagnostics symbols={symbols} />
                 </div>
-              ) : (
-                <ResearchView symbols={symbols} onToast={showToast} />
               )}
+              {aiSub === 'lab' && <ResearchView symbols={symbols} onToast={showToast} />}
+              {aiSub === 'governor' && <GovernorView onToast={showToast} />}
             </div>
           )}
 
