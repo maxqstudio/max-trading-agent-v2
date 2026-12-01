@@ -133,52 +133,32 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
             "bars": [b.model_dump() for b in list(orchestrator.bars.get(sym, ()))[-32:]],
         }
 
-    # --- Evolution & Shadow Arena ---
+    # --- Daily Model Calibration & Version Snapshots ---
     @api.get("/evolution")
     async def get_evolution() -> dict[str, Any]:
-        reflections = await orchestrator.db.list_reflections(limit=15)
         equity_curve = await orchestrator.db.list_equity_curve(limit=120)
         return {
             "running": orchestrator.evolution_running,
             "auto_promote": False,
             "active_snapshot": orchestrator.gate.active_snapshot.model_dump(mode="json"),
-            "active_challenger": (
-                orchestrator.gate.active_challenger.model_dump(mode="json")
-                if orchestrator.gate.active_challenger
-                else None
-            ),
+            "active_challenger": None,
             "snapshots": [s.model_dump(mode="json") for s in orchestrator.gate.snapshots],
-            "challengers": [c.model_dump(mode="json") for c in orchestrator.gate.challenger_history[:12]],
-            "reflections": [r.model_dump(mode="json") for r in reflections],
+            "challengers": [],
+            "reflections": [],
+            "dl_champion": {"trained": orchestrator.dl_net.trained, "val_acc": round(orchestrator.dl_net.last_val_accuracy, 4)},
+            "ml_champion": {
+                "trained": orchestrator.ml_labeler.trained,
+                "samples": orchestrator.ml_labeler.n_samples,
+                "brier_score": round(orchestrator.ml_labeler.brier_score, 4),
+                "oos_accuracy": round(orchestrator.ml_labeler.oos_accuracy, 4),
+            },
+            "last_audit": orchestrator.last_research_audit,
             "equity_curve": equity_curve,
         }
 
     @api.post("/evolution/run")
     async def run_evolution() -> dict[str, Any]:
         return await orchestrator.run_evolution_cycle()
-
-    @api.post("/evolution/approve")
-    async def approve_challenger() -> dict[str, Any]:
-        cand = orchestrator.gate.active_challenger
-        if cand is None:
-            raise HTTPException(status_code=400, detail="No active Challenger to promote")
-        if cand.status != "PENDING_APPROVAL":
-            min_req = orchestrator.config.evolution.shadow_min_trades
-            raise HTTPException(
-                status_code=400,
-                detail=f"Challenger {cand.version_id} is still {cand.status} ({cand.shadow_trades}/{min_req} shadow trades) — must pass Shadow Arena before promotion",
-            )
-        snap = await orchestrator.promote_active_challenger(note="Approved from Quant Cockpit Dashboard")
-        if snap is None:
-            raise HTTPException(status_code=400, detail="Challenger could not be promoted")
-        return {"promoted": snap.model_dump(mode="json")}
-
-    @api.post("/evolution/reject")
-    async def reject_challenger() -> dict[str, Any]:
-        ok = await orchestrator.reject_active_challenger("Rejected from Quant Cockpit Dashboard")
-        if not ok:
-            raise HTTPException(status_code=400, detail="No active Challenger to reject")
-        return {"rejected": True}
 
     @api.post("/evolution/rollback")
     async def rollback_champion(req: RollbackRequest) -> dict[str, Any]:

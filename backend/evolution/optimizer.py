@@ -233,13 +233,9 @@ class PurgedWalkForwardOptimizer:
             champion_ml, new_ml, ox, oy, min_oos_gain=champion_config.evolution.ml_min_oos_gain
         )
 
-        # Strategy parameters are searched on the most recent part of the window only (much cheaper).
-        if param_window_bars:
-            pw = max(param_window_bars, 200)
-            train_bars = {sym: bars[-pw:] for sym, bars in train_bars.items()}
-            oos_bars = {sym: bars[-max(60, pw):] for sym, bars in oos_bars.items()}
-
-        # 3. Evaluate Champion baseline on Out-of-Sample split + Monte Carlo
+        # 3. Evaluate Champion baseline vs newly calibrated models on Unseen Out-of-Sample split + Monte Carlo.
+        #    Strategy parameters are kept frozen during daily model calibration to prevent parameter overfitting.
+        del extra_patches, param_window_bars
         report("champion_oos")
         champ_oos, champ_trades, _ = self.backtester.run(
             oos_bars,
@@ -256,67 +252,8 @@ class PurgedWalkForwardOptimizer:
         champ_oos.mc_p95_dd_pct = mc_c.p95_max_dd_pct
         champ_oos.mc_ruin_prob = mc_c.ruin_probability
 
-        # 4. Build candidate pool (LLM patches first + bounded random search proposals)
-        cfg_dict = champion_config.model_dump(mode="json")
-        candidate_patch_sets: list[list[ParameterPatch]] = []
-        if extra_patches:
-            candidate_patch_sets.append(extra_patches)
-
-        current_values = {}
-        for path in TUNABLE_SPACE:
-            try:
-                current_values[path] = float(get_nested_value(cfg_dict, path))
-            except KeyError:
-                continue
-        keys = list(current_values)
-        trials = max(4, champion_config.evolution.wfo_trials)
-        for _ in range(trials):
-            chosen = self.rng.choice(keys, size=min(3, len(keys)), replace=False)
-            pset: list[ParameterPatch] = []
-            for k in chosen:
-                lo, hi = TUNABLE_SPACE[str(k)]
-                cur = current_values[str(k)]
-                proposed = float(self.rng.uniform(lo, hi))
-                pset.append(
-                    ParameterPatch(
-                        path=str(k),
-                        old_value=cur,
-                        new_value=round(proposed, 3),
-                        rationale="Walk-Forward bounded exploration",
-                    )
-                )
-            if extra_patches:
-                pset = list(extra_patches[:2]) + pset[:2]
-            candidate_patch_sets.append(pset)
-
-        # Select parameters on Train, then evaluate the selected bundle on OOS.
-        scored_train: list[tuple[float, TradingConfig, list[ParameterPatch]]] = []
-        for trial, pset in enumerate(candidate_patch_sets, 1):
-            report("parameter_search", trial=trial, trials=len(candidate_patch_sets))
-            cand_cfg, applied = apply_safe_patches(champion_config, pset)
-            if not applied:
-                continue
-            tr_m, _, _ = self.backtester.run(
-                train_bars,
-                cand_cfg,
-                specs=sym_specs,
-                dl_net=dl_net,
-                ml_labeler=ml_labeler,
-            )
-            tr_score = tr_m.sharpe_ratio + 0.5 * tr_m.profit_factor - 0.35 * tr_m.max_drawdown_pct
-            scored_train.append((tr_score, cand_cfg, applied))
-
         best_cfg = champion_config
         best_patches: list[ParameterPatch] = []
-        report("parameter_baseline")
-        baseline_train, _, _ = self.backtester.run(
-            train_bars, champion_config, specs=sym_specs, dl_net=dl_net, ml_labeler=ml_labeler,
-        )
-        baseline_score = baseline_train.sharpe_ratio + 0.5 * baseline_train.profit_factor - 0.35 * baseline_train.max_drawdown_pct
-        if scored_train:
-            score, config, patches = max(scored_train, key=lambda item: item[0])
-            if score > baseline_score:
-                best_cfg, best_patches = config, patches
 
         report("candidate_oos")
         best_oos, oos_trades, _ = self.backtester.run(
@@ -391,7 +328,13 @@ def _pick_ml(
     if not new.trained:
         return (champion if has_champ else new), {"adopted": False, "reason": "training skipped (too few setups)"}
     if not has_champ:
-        return new, {"adopted": True, "reason": "first model"}
+        n = new.score(ox, oy)
+        if n is not None and n >= 0.25:
+            return (champion if champion is not None else CalibratedMetaLabeler()), {
+                "adopted": False,
+                "reason": f"first model rejected (OOS Brier {n:.4f} >= 0.2500)",
+            }
+        return new, {"adopted": True, "reason": f"first model (OOS Brier {n:.4f})" if n is not None else "first model"}
     c, n = champion.score(ox, oy), new.score(ox, oy)
     if c is None or n is None:
         # Too few unseen setups to compare. Prefer the model that learned from more setups.

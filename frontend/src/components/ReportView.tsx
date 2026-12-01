@@ -243,7 +243,7 @@ export const ReportView: React.FC<Props> = ({ onToast }) => {
           <div>
             <div className="flex items-center gap-2">
               <BarChart3 className="w-4 h-4 text-[#06B6D4]" />
-              <h2 className="text-sm font-bold">Performance Report — Live, Paper &amp; Challenger Analytics</h2>
+              <h2 className="text-sm font-bold">Performance Report — Paper &amp; Live MT5 Analytics</h2>
             </div>
             <p className="text-xs text-[#8A9BB5]">
               Detailed quant breakdown by book, symbol, strategy, market regime, exit reason, execution costs, and live-vs-OOS decay.
@@ -258,8 +258,6 @@ export const ReportView: React.FC<Props> = ({ onToast }) => {
             >
               <option value="FULL">Full Entry</option>
               <option value="VETO">Full Entry + LLM</option>
-              <option value="SHADOW">Challenger · AI Veto</option>
-              <option value="SHADOW_RAW">Challenger · Raw</option>
               <option value="LIVE">MT5 Account (Demo / Live)</option>
               <option value="ALL_PAPER">All Paper Books Combined</option>
             </select>

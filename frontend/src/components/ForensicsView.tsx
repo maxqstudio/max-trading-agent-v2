@@ -47,8 +47,6 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
               <option value="LEGACY">Legacy (source unrecorded)</option>
               <option value="FULL">Full Entry</option>
               <option value="VETO">Full Entry + LLM</option>
-              <option value="SHADOW">Challenger (AI Veto)</option>
-              <option value="SHADOW_RAW">Challenger (Raw)</option>
             </select>
             <select value={sym} onChange={(e) => setSym(e.target.value)} className="px-2.5 py-1 rounded cockpit-sub mono">
               <option value="ALL">All Pairs</option>

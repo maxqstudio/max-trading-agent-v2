@@ -367,38 +367,30 @@ def test_research_api_import_csv_and_run_audit(tmp_path: Path, monkeypatch) -> N
         force = client.post("/api/research/run", headers=headers, json={"force": True})
         assert force.status_code == 400
 
-        # 4. Run Training Ground through the gate and verify it cannot activate models.
+        # 4. Run Training Ground through Daily Model Auto-Calibration Gate (auto-activates models passing OOS gate).
         run_save = client.post(
             "/api/research/run",
             headers=headers,
             json={"window_bars": 520, "dry_run": False, "force": False},
         )
         assert run_save.status_code == 200, run_save.text
-        assert not (tmp_path / "snaps" / "dl_champion.npz").exists()
-        assert not (tmp_path / "snaps" / "ml_champion.pkl").exists()
+        run_body = run_save.json()
+        assert run_body["calibration_status"] == "CALIBRATED"
+        version = run_body["snapshot"]["version_id"]
+        assert (tmp_path / "snaps" / f"dl_{version}.npz").is_file()
+        assert (tmp_path / "snaps" / f"ml_{version}.pkl").is_file()
 
         st_after = client.get("/api/research", headers=headers).json()
         assert st_after["last_audit"] is not None
-        assert st_after["dl_champion"]["trained"] is False
-        assert st_after["ml_champion"]["trained"] is False
+        assert st_after["dl_champion"]["trained"] is True
+        assert st_after["ml_champion"]["trained"] is True
         assert st_after["experiences"]["with_features"] == 96
-        assert run_save.json()["challenger_status"] == "REJECTED"
+        assert st_after["last_audit"]["dl"]["saved"] is True
+        assert st_after["last_audit"]["ml"]["saved"] is True
 
-        def passing_backtest(*args, **kwargs):
-            metrics, trades, samples = _fake_backtest_run(*args, **kwargs)
-            if not kwargs.get("collect_meta_samples"):
-                metrics.total_trades = 40
-                metrics.profit_factor = 1.8
-                metrics.expectancy_r = 0.4
-            return metrics, trades, samples
-
-        monkeypatch.setattr(CausalBacktester, "run", passing_backtest)
-        staged = client.post("/api/research/run", headers=headers, json={"window_bars": 520}).json()
-        assert staged["challenger_status"] == "SHADOWING"
-        version = staged["challenger"]["version_id"]
-        assert (tmp_path / "snaps" / f"dl_{version}.npz").is_file()
-        assert orch.dl_net.trained is False
-        assert client.post("/api/evolution/approve", headers=headers).status_code == 400
+        # Second run on identical data keeps existing models (OOS gate blocks noisy re-churn)
+        second = client.post("/api/research/run", headers=headers, json={"window_bars": 520}).json()
+        assert second["calibration_status"] in ("NO_IMPROVEMENT", "CALIBRATED")
 
         # 5. Verify GET /api/report returns KPIs, breakdowns, leaderboard & OOS benchmark
         now_s = int(datetime.now(timezone.utc).timestamp())

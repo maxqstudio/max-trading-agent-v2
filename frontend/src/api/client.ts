@@ -90,13 +90,11 @@ export const api = {
     req<any>('/api/research/run', { method: 'POST', body: JSON.stringify(body) }),
   importResearchCsv: (filename: string, content: string) =>
     req<any>('/api/research/import-csv', { method: 'POST', body: JSON.stringify({ filename, content }) }),
-  approveChallenger: () => req<any>('/api/evolution/approve', { method: 'POST' }),
-  rejectChallenger: () => req<any>('/api/evolution/reject', { method: 'POST' }),
   rollbackChampion: (version_id: string) =>
     req<any>('/api/evolution/rollback', { method: 'POST', body: JSON.stringify({ version_id }) }),
   getJournal: (mode = 'ALL', symbol = 'ALL') =>
     req<any>(`/api/journal?mode=${encodeURIComponent(mode)}&symbol=${encodeURIComponent(symbol)}&limit=100`),
-  getReport: (book = 'RAW', days = 0) =>
+  getReport: (book = 'FULL', days = 0) =>
     req<any>(`/api/report?book=${encodeURIComponent(book)}&days=${encodeURIComponent(String(days))}`),
   getConfig: () => req<any>('/api/config'),
   updateRisk: (body: Record<string, unknown>) =>

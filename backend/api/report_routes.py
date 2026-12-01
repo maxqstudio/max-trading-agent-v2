@@ -27,8 +27,6 @@ from backend.evolution.monte_carlo import run_monte_carlo_stress
 BOOK_LABELS: dict[str, str] = {
     "PAPER": PAPER_LABELS["full"],
     **{name.upper(): PAPER_LABELS[name] for name in PAPER_BOOKS},
-    "SHADOW": "Challenger · AI Veto",
-    "SHADOW_RAW": "Challenger · Raw",
     "LIVE": "MT5 Account (Demo / Live)",
     "ALL_PAPER": "All Paper Books Combined",
 }
@@ -336,8 +334,6 @@ def register_report_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
         leaderboard: list[dict[str, Any]] = []
         for b_key, b_label in (
             *((name.upper(),PAPER_LABELS[name]) for name in PAPER_BOOKS),
-            ("SHADOW", "Challenger (AI Veto)"),
-            ("SHADOW_RAW", "Challenger (Raw)"),
             ("LIVE", "MT5 Account"),
         ):
             bt = await _fetch_book_trades(orch, b_key)

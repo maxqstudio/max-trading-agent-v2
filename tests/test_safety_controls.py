@@ -156,7 +156,8 @@ def test_control_endpoints_require_token(tmp_path: Path) -> None:
         ("post", "/api/control/mode", {"trading_mode": "MT5_DEMO"}),
         ("put", "/api/config/risk", {"risk_per_trade_pct": 1.0}),
         ("post", "/api/control/pause", None),
-        ("post", "/api/evolution/approve", None),
+        ("post", "/api/evolution/run", None),
+        ("post", "/api/evolution/rollback", {"version_id": "v1.0"}),
     ]:
         r = getattr(anon, method)(url, json=body) if body is not None else getattr(anon, method)(url)
         assert r.status_code == 401, url

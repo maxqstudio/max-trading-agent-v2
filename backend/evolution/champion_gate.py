@@ -223,6 +223,37 @@ class ChampionChallengerGate:
         self.active_challenger = None
         return new_snap
 
+    def publish_calibrated_models(
+        self,
+        config: TradingConfig,
+        oos_metrics: BacktestMetrics,
+        *,
+        note: str = "Daily OOS model calibration",
+        current_equity: float = 10000.0,
+    ) -> ChampionSnapshot:
+        """Publish newly calibrated DL/ML weights as a new versioned snapshot (keeping rollback history)."""
+        next_ver = self._next_version_id().split("-cand", 1)[0]
+        new_cfg = config.model_copy(deep=True)
+        new_cfg.app.version = next_ver
+        for snap in self.snapshots:
+            if snap.status == "ACTIVE":
+                snap.status = "ARCHIVED"
+        new_snap = ChampionSnapshot(
+            version_id=next_ver,
+            created_at_ms=utc_now_ms(),
+            status="ACTIVE",
+            config_snapshot=new_cfg.model_dump(mode="json"),
+            oos_metrics=oos_metrics,
+            note=note,
+            live_trades_since_promo=0,
+            live_peak_equity=current_equity,
+            live_max_dd_pct=0.0,
+        )
+        self.snapshots.insert(0, new_snap)
+        self.active_config = new_cfg
+        self.active_challenger = None
+        return new_snap
+
     def reject_active_challenger(self, reason: str = "Rejected by operator") -> bool:
         if self.active_challenger is None:
             return False
