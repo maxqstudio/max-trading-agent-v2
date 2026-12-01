@@ -83,6 +83,20 @@ def authorize(orch,name,signal,spec,spread_pts,context=None,*,ml_probability=.5,
         block=orch._entry_filter(context,strategy_id=signal.strategy_id,regime=signal.regime.value)
         if block.code:
             decision.approved,decision.reason_code,decision.detail=False,block.code,block.detail
+    if decision.approved:
+        gov_ok,gov_code,gov_detail=orch.governor.allow_main_entry(signal.strategy_id)
+        if not gov_ok:
+            if gov_code=="GOVERNOR_SHADOW_ONLY":
+                orch.governor.track_shadow_signal(
+                    signal,signal.entry_price,utc_now_ms()//1000,max_hold_min=orch.config.paper.max_hold_min
+                )
+            decision.approved,decision.reason_code,decision.detail=False,gov_code,gov_detail
+        else:
+            gov_mult=orch.governor.risk_multiplier(signal.strategy_id)
+            if gov_mult<0.999:
+                scaled=scale_volume(decision.volume,gov_mult,spec)
+                if scaled>0:
+                    decision.volume=scaled
     return decision
 
 

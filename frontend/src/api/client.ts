@@ -120,6 +120,12 @@ export const api = {
   saveShields: (body: Record<string, unknown>) => req<any>('/api/setup/shields', { method: 'PUT', body: JSON.stringify(body) }),
   saveCalibration: (body: Record<string, unknown>) => req<any>('/api/setup/calibration', { method: 'PUT', body: JSON.stringify(body) }),
   saveInstruments: (body: Record<string, unknown>) => req<any>('/api/setup/instruments', { method: 'PUT', body: JSON.stringify(body) }),
+  getGovernor: () => req<any>('/api/governor'),
+  saveGovernorConfig: (body: Record<string, unknown>) => req<any>('/api/governor/config', { method: 'PUT', body: JSON.stringify(body) }),
+  forceGovernorState: (strategy_id: string, state: 'ACTIVE' | 'PROBATION' | 'SHADOW_ONLY') =>
+    req<any>(`/api/governor/strategy/${encodeURIComponent(strategy_id)}/state`, { method: 'POST', body: JSON.stringify({ state }) }),
+  evaluateGovernorOos: () => req<any>('/api/governor/evaluate-oos', { method: 'POST' }),
+  resetGovernor: () => req<any>('/api/governor/reset', { method: 'POST' }),
   saveLlmSetup: (body: Record<string, unknown>) => req<any>('/api/setup/llm', { method: 'PUT', body: JSON.stringify(body) }),
   listModels: (provider: string, api_key = '', base_url = '') =>
     req<any>('/api/setup/llm/models', { method: 'POST', body: JSON.stringify({ provider, api_key, base_url }) }),

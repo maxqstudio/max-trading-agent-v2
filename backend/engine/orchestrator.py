@@ -42,6 +42,7 @@ from backend.evolution.bandit import ContextualBanditRL
 from backend.evolution.champion_gate import ChampionChallengerGate
 from backend.evolution.experience_hub import UnifiedExperienceHub
 from backend.evolution.llm_reflector import LLMReflectionAnalyst
+from backend.engine.governor import StatisticalGovernor
 from backend.llm.router import LLMRouter
 from backend.engine.exit_policy import ProfitLock, evaluate, stage_stop
 from backend.engine.filters import HTF_BUCKETS, ICHI_BUCKETS, SESSIONS, FilterLearner, decide
@@ -203,6 +204,7 @@ class TradingOrchestrator:
             self.risk.paused = True
         self.order_sm = IdempotentOrderStateMachine(order_ttl_ms=config.instruments.order_ttl_ms)
         self.suite = StrategySuite.from_config(config)
+        self.governor = StatisticalGovernor(config.governor, list(config.strategies.keys()))
 
         # 4-Pillar Self-Improving AI
         self.dl_net = SequenceConvNet()
@@ -271,6 +273,11 @@ class TradingOrchestrator:
         rl_kv = await self.db.get_kv("rl_exit_state")
         if rl_kv:
             self.rl_exit.load_dict(rl_kv)
+
+        gov_kv = await self.db.get_kv("governor_state_v1")
+        if gov_kv:
+            self.governor.load_dict(gov_kv)
+        self.governor.ensure_strategies(list(self.config.strategies.keys()))
 
         online=await self.db.get_kv("rl_unified_online_v1")
         previous=await self.db.get_kv("rl_full_entry_v1")
@@ -364,8 +371,31 @@ class TradingOrchestrator:
         self.risk.config = cfg.risk
         self.shields.config = cfg.shields
         self.suite = StrategySuite.from_config(cfg)
+        self.governor.config = cfg.governor
+        self.governor.ensure_strategies(list(cfg.strategies.keys()))
         self.rl_exit.be_trigger_r = cfg.ai.rl_exit_be_trigger_r
         self.rl_exit.trail_trigger_r = cfg.ai.rl_exit_trail_trigger_r
+
+    async def _save_governor(self) -> None:
+        await self.db.set_kv("governor_state_v1", self.governor.to_dict(), utc_now_ms())
+
+    async def _handle_governor_events(self, events: list[dict[str, Any]]) -> None:
+        if not events:
+            return
+        await self._save_governor()
+        for ev in events:
+            msg = f"Governor [{ev['target']}]: {ev['old_state']} -> {ev['new_state']} ({ev['reason']})"
+            await self._log_decision(
+                DecisionEvent(
+                    symbol="SYSTEM",
+                    category="EVOLUTION",
+                    tag="GOVERNOR",
+                    strategy_id=ev["target"] if ev["target"] in self.config.strategies else "",
+                    message=msg,
+                    metadata=ev,
+                )
+            )
+            await self._notify(msg)
 
     def apply_champion_config(self, champion_cfg: TradingConfig) -> TradingConfig:
         """Apply evolved strategy/AI/risk params while preserving user Setup settings (local.yaml)."""
@@ -533,6 +563,16 @@ class TradingOrchestrator:
                     )
                     self.online_rl_ids.add(receipt)
                     await self._save_online_learning()
+            gov_evs: list[dict[str, Any]] = []
+            ev = self.governor.record_trade(tr.strategy_id, tr.pnl_r, now_sec)
+            if ev:
+                gov_evs.append(ev)
+            dd_ev = self.governor.update_account_dd(self.account.daily_dd_pct, now_sec)
+            if dd_ev:
+                gov_evs.append(dd_ev)
+            await self._save_governor()
+            if gov_evs:
+                await self._handle_governor_events(gov_evs)
             await self._log_decision(
                 DecisionEvent(
                     symbol=tr.symbol,
@@ -571,6 +611,9 @@ class TradingOrchestrator:
                 delta = 3 if tk.bid > prev.bid else (-3 if tk.bid < prev.bid else 0)
                 self.buy_pressure[tk.symbol] = max(18, min(84, cur_p + delta))
             await self._update_paper_positions_on_tick(tk, now_sec)
+            v_evs = self.governor.step_virtual_shadow(tk.symbol, tk.bid, tk.ask, now_sec)
+            if v_evs:
+                await self._handle_governor_events(v_evs)
 
         # Persist what we know about open MT5 positions whenever the set changes, so a position
         # that closes while the bot is off is still recorded on the next start.
@@ -809,6 +852,26 @@ class TradingOrchestrator:
                 )
             )
             return
+        gov_ok, gov_code, gov_detail = self.governor.allow_main_entry(best_sig.strategy_id)
+        if not gov_ok:
+            if gov_code == "GOVERNOR_SHADOW_ONLY":
+                self.governor.track_shadow_signal(
+                    best_sig, best_sig.entry_price, bar.timestamp, max_hold_min=self.config.paper.max_hold_min
+                )
+            await self.signal_stage(frame, "RISK", "REJECT", f"{gov_code}: {gov_detail}")
+            self.active_thought = f"{sym} {best_sig.strategy_id} {best_sig.side.value} held by Governor: {gov_detail}"
+            await self._log_decision(
+                DecisionEvent(
+                    symbol=sym, category="BLOCK", tag=gov_code.replace("_", " "), strategy_id=best_sig.strategy_id,
+                    side=best_sig.side.value, message=gov_detail, latency_ms=lat_ms,
+                )
+            )
+            return
+        gov_mult = self.governor.risk_multiplier(best_sig.strategy_id)
+        if gov_mult < 0.999:
+            scaled = scale_volume(risk_dec.volume, gov_mult, spec)
+            if scaled > 0:
+                risk_dec.volume = scaled
         if reviewed and not per_trade_llm:
             # Periodic / Hybrid fast path: instant (<0.1ms) evaluation against latest DeskBrief — ZERO price drift!
             if self.supervisor.brief_is_due() and not self._brief_refreshing:
@@ -1395,6 +1458,19 @@ class TradingOrchestrator:
         if p.session:
             self.filter_learner.record(p.htf_m15, p.htf_h1, p.session, r, ichi=p.ichi_m15)
             await self.db.set_kv("filter_stats", self.filter_learner.to_dict(), utc_now_ms())
+        gov_evs: list[dict[str, Any]] = []
+        g_ev = self.governor.record_trade(p.strategy_id, r, now_sec)
+        if g_ev:
+            gov_evs.append(g_ev)
+        full_book = self.paper_books.get("full")
+        if full_book is not None and full_book.day_start > 0:
+            paper_dd = max(0.0, ((full_book.day_start - full_book.equity) / full_book.day_start) * 100.0)
+            dd_ev = self.governor.update_account_dd(paper_dd, now_sec)
+            if dd_ev:
+                gov_evs.append(dd_ev)
+        await self._save_governor()
+        if gov_evs:
+            await self._handle_governor_events(gov_evs)
         key = p.veto if p.veto in VETO_KEYS else "NONE"
         st = self.veto_stats.setdefault(key, {"n": 0, "wins": 0, "sum_r": 0.0, "sum_money": 0.0})
         st["n"] += 1

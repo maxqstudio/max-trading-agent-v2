@@ -159,6 +159,31 @@ class FiltersConfig(BaseModel):
     min_samples: int = 30
 
 
+class GovernorConfig(BaseModel):
+    """Deterministic (non-LLM) Strategy & Risk-Throttle Governor."""
+
+    enabled: bool = True
+    # Strategy demotion (ACTIVE / PROBATION -> SHADOW_ONLY)
+    min_trades_demote: int = 25
+    demote_pf_below: float = 0.85
+    demote_exp_below: float = -0.10
+    demote_max_dd_pct: float = 8.0
+    # Strategy recovery (SHADOW_ONLY -> PROBATION -> ACTIVE)
+    min_trades_promote: int = 25
+    promote_pf_above: float = 1.10
+    promote_exp_above: float = 0.05
+    promote_max_dd_pct: float = 6.0
+    cooldown_hours: int = 48
+    probation_trades: int = 10
+    probation_risk_mult: float = 0.50
+    # Account-level rolling DD brake
+    risk_throttle_enabled: bool = True
+    throttle_dd_pct: float = 3.0
+    shadow_watch_dd_pct: float = 6.0
+    throttle_recover_dd_pct: float = 1.5
+    rolling_window_trades: int = 35
+
+
 class TradingConfig(BaseModel):
     app: AppConfig = Field(default_factory=AppConfig)
     instruments: InstrumentsConfig = Field(default_factory=InstrumentsConfig)
@@ -171,6 +196,7 @@ class TradingConfig(BaseModel):
     exits: ExitConfig = Field(default_factory=ExitConfig)
     paper: PaperConfig = Field(default_factory=PaperConfig)
     filters: FiltersConfig = Field(default_factory=FiltersConfig)
+    governor: GovernorConfig = Field(default_factory=GovernorConfig)
 
 
 class EnvSettings(BaseSettings):
