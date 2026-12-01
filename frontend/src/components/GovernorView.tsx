@@ -40,6 +40,21 @@ export const GovernorView: React.FC<{ onToast: (msg: string) => void }> = ({ onT
     return <div className="cockpit-card rounded-lg p-6 text-xs text-[#8A9BB5]">Loading Statistical Governor...</div>;
   }
 
+  const toggleGovernor = async () => {
+    setBusy('toggle');
+    try {
+      const next = !cfg.enabled;
+      const r = await api.saveGovernorConfig({ enabled: next });
+      setData(r);
+      setCfg(r.config);
+      onToast(next ? 'Strategy Governor turned ON' : 'Strategy Governor turned OFF');
+    } catch (e) {
+      onToast(`Could not toggle Governor: ${(e as Error).message}`);
+    } finally {
+      setBusy('');
+    }
+  };
+
   const saveConfig = async () => {
     setBusy('save');
     try {
@@ -124,6 +139,23 @@ export const GovernorView: React.FC<{ onToast: (msg: string) => void }> = ({ onT
           </div>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={toggleGovernor}
+            disabled={busy === 'toggle'}
+            className={`${btnCls} ${
+              cfg.enabled
+                ? 'bg-[#10B981]/15 text-[#10B981] border-[#10B981]/50 hover:bg-[#10B981]/25'
+                : 'bg-[#EF4444]/15 text-[#EF4444] border-[#EF4444]/50 hover:bg-[#EF4444]/25'
+            }`}
+            title="Turn Statistical Strategy Governor ON or OFF immediately"
+          >
+            {busy === 'toggle' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <span className={`w-2 h-2 rounded-full ${cfg.enabled ? 'bg-[#10B981]' : 'bg-[#EF4444]'}`} />
+            )}
+            {cfg.enabled ? 'Governor: ON' : 'Governor: OFF'}
+          </button>
           <button
             onClick={evalOos}
             disabled={busy === 'oos'}
