@@ -54,14 +54,14 @@ LLM suggestions can never raise risk: patches are whitelisted, clamped, capped a
 
 ## Claude Trade Supervisor (veto layer)
 
-Every trade the quant engine wants to take (strategy → bandit → ML filter → risk-sized) is sent to the supervisor before it reaches MT5. It answers **APPROVE**, **REDUCE** (0.25–0.9× size) or **REJECT** with a one-line reason that shows up in the dashboard decision log. It can never enlarge a trade, move SL/TP or open anything by itself.
+Every trade the quant engine wants to take (RAW candidates → ML + DL filters → bandit selection → risk-sized) is sent to the supervisor before it reaches MT5. It answers **APPROVE**, **REDUCE** (0.25–0.9× size) or **REJECT** with a one-line reason that shows up in the dashboard decision log. It can never enlarge a trade, move SL/TP or open anything by itself.
 
 Tuned for M1 scalping (`supervisor:` in `config/default.yaml`):
 - one call with a compact (~400 token) context, `ANTHROPIC_FAST_MODEL` (default `claude-haiku-5-5`) at `effort: low`, 6 s timeout; it runs off the bridge loop so the EA never waits
 - `on_unavailable: block` (default) skips the trade if the model is slow, down, invalid or over budget; `allow` trades without a veto instead
 - after the answer, kill switch / pause / open position / price drift (`max_price_drift_atr`) are re-checked
 - `max_calls_per_hour` and `daily_budget_usd` cap spend; `GET /api/llm/status` shows approve/reduce/reject counts and spend
-- `review_in_shadow: true` lets you judge the supervisor on paper trades before going live
+- Paper entry does not call the supervisor; automatic Supervisor Desk Brief calls pause in `SHADOW_ONLY` mode. Manual provider tests and research reflection remain separate.
 
 ## Safety Rails (read before trading real money)
 
@@ -75,10 +75,16 @@ See [mql5/README_MT5_SETUP.md](mql5/README_MT5_SETUP.md) for detailed MT5 config
 
 ## Training Ground and Evolution
 
-MT5 backfill and CSV imports feed the same M1 `bars` table. Training Ground replays the bars into `experiences` as `BACKTEST` (0.30×). Six Paper books write `PAPER` (0.85×), the Challenger arenas write `SHADOW` (0.85×), and EA 2.22 supplies confirmed broker closes for `LIVE` (1.00×). Paper, Shadow, and MT5 capture model features at entry. Legacy journal records without entry features remain available in the journal.
+Paper has two exclusive modes: **Full Entry** and **Full Entry + LLM Veto**. One setup opens one visible position. LLM approval routes to the veto mode; rejection or unavailability routes only to the virtual Full Entry comparator. This is a breakdown by selected mode, not a parallel ablation experiment. Both modes share paper capital and hard risk limits. Broker execution continues to honor the final LLM veto; virtual fallback never authorizes an MT5 order.
 
-Paper uses exclusive AND categories: RAW only → RAW + ML only → RAW + ML + DL only → add RL1 → add RL2 → add LLM. One setup opens once in its highest completed category, never once in every matching category. ML receives neutral DL features and must pass before the separate DL direction gate. RL1 selects a strategy that must still pass both gates; RL2 manages exits, not entry votes. While LLM review is pending, no lower-category position opens; a veto routes one paper outcome to the preceding category. Categories share one paper account and risk limits. Performance is a breakdown by selected category, not a parallel ablation experiment. Hit & Run is removed. New exclusive data uses separate version IDs and persistence.
+The original decision pipeline is restored: quantitative RAW candidates -> RL1 strategy selection -> ML meta-labeler using the DL prediction as input -> Risk Guard -> final configured LLM veto -> Entry -> RL2 exit management. DL is not a separate directional veto. ML remains calibrated HistGradientBoosting; no new models or strategies are added. Hit & Run remains removed.
 
-Evolution uses closed bars for the 1D-CNN and labeled experiences for the ML meta-labeler. It multiplies each source weight by exponential recency decay. Both trade timestamps must fall within the training cutoff. Model selection uses a separate window from the final OOS and Monte Carlo gate.
+**AI Signal Diagnostics** combines the signal trace, paper mode results, and existing ML/DL/RL panels in one page. Filter the most recent 200 evaluated opportunities by symbol, component, status and source. DL is marked INFO/WARMUP; ML, risk and LLM show their actual acceptance or rejection. RL2 actions and closed outcomes are linked to their entry trace. Traces explain processing and rejection; they do not establish each AI component's causal profitability contribution.
 
-Run Training Ground or Evolution from the dashboard to stage eligible candidates. Passing OOS and Monte Carlo opens Shadow Arena. A candidate that passes Shadow Arena becomes `PENDING_APPROVAL` for the operator. Promotion and rollback switch the versioned configuration and DL/ML bundle together. The offline CLI produces the audit report. Simulator runs use separate database and snapshot paths.
+Training uses the previous methods again. DL learns from closed bar sequences. ML consumes labeled experiences from BACKTEST (0.30x), PAPER (0.85x), SHADOW (0.85x) and verified LIVE demo/real fills (1.00x), with recency decay and chronological cutoffs. There is no RAW-only book restriction. Features are captured at entry; rows without valid features are not ML samples. Model selection and the final OOS/Monte Carlo gate remain separate.
+
+RL1 and RL2 update online from the single selected closed paper outcome, using net R and the previous terminal-summary exit update. When paper is disabled, broker closes update the online learners. The verdict itself is not a training label. Policy state and learning receipts are persisted together in `rl_unified_online_v1` to prevent repeated learning from a retried close. The experimental RAW-only and frozen FULL ENTRY learning trackers are no longer active; historical replay does not automatically train RL.
+
+Training Ground displays worker progress, DL epoch/batch, ML training, parameter trials, OOS/Monte Carlo phases, elapsed time and terminal status. Training continues after page navigation and runs outside the tick loop.
+
+Run Training Ground or Evolution to stage eligible candidates. OOS and Monte Carlo precede Shadow Arena; operator approval is still required for promotion. Simulator runs use separate data paths. Bar history and verified broker history are preserved when the owner requests an experimental data reset; paper/shadow history, training experiences and model/learning state are cleared only by that explicit operation.

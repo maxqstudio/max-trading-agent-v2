@@ -106,6 +106,12 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
         snap["equity_curve"] = await orchestrator.db.list_equity_curve(limit=120)
         return snap
 
+    @api.get("/signal-diagnostics")
+    async def get_signal_diagnostics() -> dict[str, Any]:
+        return {"frames":list(orchestrator.signal_diagnostics),"limit":200,
+            "pipeline":"RAW -> RL1 -> ML (DL inputs) -> Risk -> final LLM veto -> Entry -> RL2",
+            "training":"DL bars; ML weighted BACKTEST/PAPER/SHADOW/LIVE; RL online closed outcomes"}
+
     # --- AI Brain Deep Diagnostics ---
     @api.get("/brain")
     async def get_brain(symbol: str = "XAUUSD") -> dict[str, Any]:
@@ -113,6 +119,7 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
         return {
             "symbol": sym,
             "bandit_matrix": orchestrator.bandit.get_matrix(sym),
+            "rl_learning": {"source":"ONLINE_CLOSED_TRADES", "updates":len(orchestrator.online_rl_ids)},
             "dl_prediction": orchestrator.dl_preds.get(sym).model_dump() if sym in orchestrator.dl_preds else {},
             "dl_trained": orchestrator.dl_net.trained,
             "dl_val_acc": round(orchestrator.dl_net.last_val_accuracy, 4),
@@ -187,9 +194,9 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
     ) -> dict[str, Any]:
         # LIVE = real MT5 fills (demo or live account), PAPER = virtual SHADOW_ONLY fills,
         # SHADOW = challenger arena.
-        from backend.engine.orchestrator import PAPER_VERSION, RAW_VERSION, PAPER_BOOKS
+        from backend.engine.orchestrator import PAPER_BOOKS
         from backend.api.paper_routes import journal_mode_label
-        from backend.engine.paper_cohorts import COHORTS
+        from backend.engine.paper_cohorts import COHORTS, paper_category, paper_versions
 
         is_shadow = True if mode in ("SHADOW", "SHADOW_RAW") else (False if mode in ("LIVE", "PAPER", *[name.upper() for name in PAPER_BOOKS]) else None)
         sym = None if (not symbol or symbol == "ALL") else symbol
@@ -197,11 +204,8 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
             limit=limit,
             is_shadow=is_shadow,
             symbol=sym,
-            version_id={
-                "PAPER": PAPER_VERSION,
-                "RAW": RAW_VERSION,
-                **{name.upper(): version for name, version in PAPER_BOOKS.items()},
-            }.get(mode),
+            version_ids=paper_versions("full" if mode in ("PAPER","FULL") else mode.lower())
+                if mode in ("PAPER","FULL") or mode.lower() in PAPER_BOOKS else None,
             exclude_version_prefix="PAPER" if mode == "LIVE" else None,
             execution_origins=["MT5_DEMO","MT5_REAL"] if mode == "LIVE" else ["SIMULATOR"] if mode == "SIMULATOR" else ["UNKNOWN"] if mode == "LEGACY" else None,
         )
@@ -226,8 +230,8 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
         ]
         return {
             "trades": [{**t.model_dump(mode="json"), "mode_label": journal_mode_label(t),
-                "paper_components": next(({"ml":COHORTS[name][1],"dl":COHORTS[name][2]} for name,version in PAPER_BOOKS.items()
-                    if t.version_id==version),None)} for t in trades],
+                "paper_components": {"ml":COHORTS[paper_category(t.version_id)][1],"dl":COHORTS[paper_category(t.version_id)][2]}
+                    if paper_category(t.version_id) else None} for t in trades],
             "session_heatmap": session_heatmap,
         }
 

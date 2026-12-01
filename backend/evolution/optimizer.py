@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass, field
+from typing import Callable, Any
 
 import numpy as np
 from sklearn.metrics import brier_score_loss
@@ -147,7 +148,13 @@ class PurgedWalkForwardOptimizer:
         param_window_bars: int | None = None,
         *,
         ml_samples: tuple[np.ndarray, np.ndarray, np.ndarray],
+        progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> WFOResult:
+        def report(stage, **details):
+            if progress:
+                progress({"stage": stage, **details})
+
+        report("building_dl_dataset")
         sym_specs = specs or DEFAULT_SPECS
         train_bars, holdout_bars = self._split_bars_purged(bars_by_symbol)
         validation_bars, oos_bars = self._split_validation_and_gate(holdout_bars)
@@ -199,8 +206,9 @@ class PurgedWalkForwardOptimizer:
         if tr_ds is not None and len(tr_ds[0]) >= champion_config.ai.dl_min_train_samples:
             dl_summary = new_dl.fit(
                 tr_ds[0], tr_ds[1], tr_ds[2], epochs=champion_config.ai.dl_epochs,
-                lr=champion_config.ai.dl_lr, sample_weight=tr_ds[3],
+                lr=champion_config.ai.dl_lr, sample_weight=tr_ds[3], progress=progress,
             )
+        report("validating_dl")
         dl_net, dl_decision = _pick_dl(
             champion_dl, new_dl, oos_ds, warm, min_oos_gain=champion_config.evolution.dl_min_oos_gain
         )
@@ -209,8 +217,10 @@ class PurgedWalkForwardOptimizer:
         #    time-decay weights, adopted only if OOS Brier beats champion by ``ml_min_oos_gain``.
         mx, my, ml_sw = ml_samples
         new_ml = CalibratedMetaLabeler()
+        report("training_ml", samples=len(mx))
         ml_summary = new_ml.fit_purged_walk_forward(mx, my, sample_weight=ml_sw)
         ml_summary["eligible_samples"] = len(mx)
+        report("validating_ml")
         _, _, (ox, oy) = self.backtester.run(
             validation_bars, champion_config, specs=sym_specs, ml_labeler=None, collect_meta_samples=True
         )
@@ -225,6 +235,7 @@ class PurgedWalkForwardOptimizer:
             oos_bars = {sym: bars[-max(60, pw):] for sym, bars in oos_bars.items()}
 
         # 3. Evaluate Champion baseline on Out-of-Sample split + Monte Carlo
+        report("champion_oos")
         champ_oos, champ_trades, _ = self.backtester.run(
             oos_bars,
             champion_config,
@@ -275,7 +286,8 @@ class PurgedWalkForwardOptimizer:
 
         # Select parameters on Train, then evaluate the selected bundle on OOS.
         scored_train: list[tuple[float, TradingConfig, list[ParameterPatch]]] = []
-        for pset in candidate_patch_sets:
+        for trial, pset in enumerate(candidate_patch_sets, 1):
+            report("parameter_search", trial=trial, trials=len(candidate_patch_sets))
             cand_cfg, applied = apply_safe_patches(champion_config, pset)
             if not applied:
                 continue
@@ -291,6 +303,7 @@ class PurgedWalkForwardOptimizer:
 
         best_cfg = champion_config
         best_patches: list[ParameterPatch] = []
+        report("parameter_baseline")
         baseline_train, _, _ = self.backtester.run(
             train_bars, champion_config, specs=sym_specs, dl_net=dl_net, ml_labeler=ml_labeler,
         )
@@ -300,9 +313,11 @@ class PurgedWalkForwardOptimizer:
             if score > baseline_score:
                 best_cfg, best_patches = config, patches
 
+        report("candidate_oos")
         best_oos, oos_trades, _ = self.backtester.run(
             oos_bars, best_cfg, specs=sym_specs, dl_net=dl_net, ml_labeler=ml_labeler,
         )
+        report("monte_carlo", iterations=best_cfg.evolution.monte_carlo_iterations)
         mc = run_monte_carlo_stress(
             [trade.pnl_r for trade in oos_trades],
             risk_per_trade_pct=best_cfg.risk.risk_per_trade_pct,

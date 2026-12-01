@@ -135,9 +135,9 @@ class RLExitAgent:
         q[last_action.value] = round(old_val + self.alpha * (reward - old_val), 4)
 
     @property
-    def avg_mfe_capture_pct(self) -> float:
+    def avg_mfe_capture_pct(self) -> float | None:
         if not self.mfe_capture_history:
-            return 68.5
+            return None
         return round(float(sum(self.mfe_capture_history) / len(self.mfe_capture_history)) * 100.0, 1)
 
     def get_policy_grid(self) -> list[dict[str, Any]]:

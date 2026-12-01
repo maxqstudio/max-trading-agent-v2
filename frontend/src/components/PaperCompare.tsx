@@ -29,11 +29,11 @@ interface Compare {
 }
 
 const COLOR: Record<string, string> = {
-  full: '#F59E0B',
+  full: '#14B8A6',
+  veto: '#F59E0B',
   ml: '#38BDF8',
   ml_dl: '#8B5CF6',
   ml_dl_rl1: '#EC4899',
-  ml_dl_rl1_rl2: '#A3E635',
   raw: '#14B8A6',
   shadow: '#8B5CF6',
   shadow_raw: '#A3E635',
@@ -107,7 +107,7 @@ export const PaperCompare: React.FC = () => {
         <table className="w-full text-xs text-left border-collapse">
           <thead>
             <tr className="border-b border-[#1F2D45] text-[#8A9BB5]">
-              <th className="py-1.5 px-2">Book</th>
+              <th className="py-1.5 px-2">Entry category</th>
               <th className="py-1.5 px-2 text-right">Equity</th>
               <th className="py-1.5 px-2 text-right">Trade</th>
               <th className="py-1.5 px-2 text-right">Win rate</th>
@@ -126,7 +126,7 @@ export const PaperCompare: React.FC = () => {
           </thead>
           <tbody className="divide-y divide-[#1F2D45] mono">
             {[
-              { title: 'Paper · Exclusive AND categories', items: (data?.rows ?? []).filter((r) => r.book !== 'mt5') },
+              { title: 'Paper · Full Entry / Final LLM veto', items: (data?.rows ?? []).filter((r) => r.book !== 'mt5') },
               { title: 'Evolution · Challenger Arena', items: data?.challengers ?? [] },
               { title: 'Broker Account', items: (data?.rows ?? []).filter((r) => r.book === 'mt5') },
             ]

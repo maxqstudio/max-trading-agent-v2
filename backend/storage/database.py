@@ -292,9 +292,13 @@ class Database:
         exclude_version_prefix: str | None = None,
         max_close_time: int | None = None,
         execution_origins: list[str] | None = None,
+        version_ids: list[str] | None = None,
     ) -> list[TradeRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        if version_ids:
+            clauses.append("version_id IN ("+",".join("?" for _ in version_ids)+")")
+            params.extend(version_ids)
         if execution_origins:
             clauses.append("execution_origin IN ("+",".join("?" for _ in execution_origins)+")")
             params.extend(execution_origins)
@@ -498,6 +502,7 @@ class Database:
         self,
         *,
         sources: list[str] | None = None,
+        books: list[str] | None = None,
         with_features_only: bool = False,
         train_cut: int | None = None,
         limit: int = 5000,
@@ -508,6 +513,9 @@ class Database:
             placeholders = ",".join("?" for _ in sources)
             clauses.append(f"source IN ({placeholders})")
             params.extend(sources)
+        if books:
+            clauses.append("book IN ("+",".join("?" for _ in books)+")")
+            params.extend(books)
         if with_features_only:
             clauses.append("features_json != '[]' AND features_json != ''")
         if train_cut is not None:

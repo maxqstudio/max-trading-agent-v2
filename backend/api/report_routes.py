@@ -19,10 +19,9 @@ from backend.core.models import TradeRecord
 from backend.engine.orchestrator import (
     PAPER_BOOKS,
     PAPER_LABELS,
-    PAPER_VERSION,
-    RAW_VERSION,
     TradingOrchestrator,
 )
+from backend.engine.paper_cohorts import paper_versions
 from backend.evolution.monte_carlo import run_monte_carlo_stress
 
 BOOK_LABELS: dict[str, str] = {
@@ -309,16 +308,11 @@ async def _fetch_book_trades(orch: TradingOrchestrator, book: str) -> list[Trade
         return [t for t in all_sh if t.version_id.endswith("-raw")]
     if book == "ALL_PAPER":
         out: list[TradeRecord] = []
-        for ver in PAPER_BOOKS.values():
-            out.extend(await orch.db.list_trades(limit=5000, version_id=ver))
+        for name in PAPER_BOOKS:
+            out.extend(await orch.db.list_trades(limit=5000, version_ids=paper_versions(name)))
         return out
-    ver_map = {
-        "PAPER": PAPER_VERSION,
-        "RAW": RAW_VERSION,
-        **{name.upper(): version for name, version in PAPER_BOOKS.items()},
-    }
-    ver = ver_map.get(book, PAPER_VERSION)
-    return await orch.db.list_trades(limit=5000, version_id=ver)
+    name = "full" if book in ("PAPER","FULL") else book.lower()
+    return await orch.db.list_trades(limit=5000, version_ids=paper_versions(name if name in PAPER_BOOKS else "full"))
 
 
 def register_report_routes(api: APIRouter, orch: TradingOrchestrator) -> None:

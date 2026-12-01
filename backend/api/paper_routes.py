@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from backend.core.models import TradeRecord
+from backend.engine.paper_cohorts import paper_category, paper_versions, LEGACY_LLM_VERSION
 from backend.engine.orchestrator import PAPER_BOOKS, PAPER_LABELS, TradingOrchestrator
 
 
@@ -16,9 +17,11 @@ class PaperResetRequest(BaseModel):
 
 
 def journal_mode_label(trade: TradeRecord) -> str:
-    for name, version in PAPER_BOOKS.items():
-        if trade.version_id == version:
-            return PAPER_LABELS[name]
+    if trade.version_id==LEGACY_LLM_VERSION:
+        return "Archived paper + LLM"
+    name = paper_category(trade.version_id)
+    if name:
+        return PAPER_LABELS[name]
     if trade.version_id.startswith("PAPER") or trade.execution_origin == "PAPER":
         return "Archived paper"
     if trade.is_shadow or trade.execution_origin == "SHADOW":
@@ -65,7 +68,7 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
         rows = []
         for name, version in PAPER_BOOKS.items():
             book = orch.paper_books[name]
-            trades = await orch.db.list_trades(limit=5000, version_id=version)
+            trades = await orch.db.list_trades(limit=5000, version_ids=paper_versions(name))
             rows.append({
                 "book": name,
                 "label": PAPER_LABELS[name],
@@ -106,7 +109,7 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
             "rows": rows,
             "challengers": challengers,
             "ai_cost_today_usd": ai_cost,
-            "note": "Exclusive AND categories: one setup opens once in its highest completed category. ML must pass before DL; RL1 selection must still pass both. RL2 manages exits. An LLM veto routes one paper outcome to the preceding category. All categories share one paper account and hard risk limits.",
+            "note": "Two exclusive paper modes: Full Entry and Full Entry + LLM Veto. One visible position per setup; LLM approval routes to the veto mode, rejection/unavailability routes to virtual Full Entry only. Outcomes are not parallel ablation cohorts. Original pipeline: RAW -> RL1 -> ML with DL inputs -> Risk -> final LLM veto -> Entry -> RL2. Training uses the original weighted experience sources and online closed outcomes.",
             "settings": {"exits": orch.config.exits.model_dump()},
         }
 

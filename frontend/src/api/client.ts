@@ -84,6 +84,7 @@ export const api = {
   getBrain: (symbol: string) => req<any>(`/api/brain?symbol=${encodeURIComponent(symbol)}`),
   getEvolution: () => req<any>('/api/evolution'),
   runEvolution: () => req<any>('/api/evolution/run', { method: 'POST' }),
+  getSignalDiagnostics: () => req<any>('/api/signal-diagnostics'),
   getResearch: () => req<any>('/api/research'),
   runResearch: (body: { window_bars?: number; dry_run?: boolean; background?: boolean } = {}) =>
     req<any>('/api/research/run', { method: 'POST', body: JSON.stringify(body) }),

@@ -169,7 +169,7 @@ def test_paper_compare_and_exit_settings(client):
     c, _, orch = client
     c.portal.call(orch.db.connect)  # the fixture does not start the engine
     r = c.get("/api/paper/compare").json()
-    assert [row["book"] for row in r["rows"]] == ["raw", "ml", "ml_dl", "ml_dl_rl1", "ml_dl_rl1_rl2", "full", "mt5"]
+    assert [row["book"] for row in r["rows"]] == ["full", "veto", "mt5"]
     assert "learning" not in r
     assert "status" in r["rows"][0]
     r = c.put("/api/setup/exits", json={"be_at_r": 0.4}).json()
@@ -185,6 +185,7 @@ def test_broker_costs_learned_from_mt5_and_manual_override(client):
 
     c, _, orch = client
     c.portal.call(orch.db.connect)
+    orch.config.paper.commission_per_lot = None  # Exercise auto costs independently of the chosen account estimate.
     sym = orch.config.instruments.symbols[0]
     view = c.get("/api/setup").json()["costs"]
     row = next(r for r in view["symbols"] if r["symbol"] == sym)
@@ -249,3 +250,24 @@ def test_put_setup_llm_saves_cross_provider_main_and_fast_chains(client):
     assert "LLM_FAST_CHAIN=gemini:gemini-3.5-flash-lite,openai:gpt-5-mini" in env_text
     assert [(p.name, p.model) for p in orch.llm.active_main] == [("openai", "gpt-6-luna"), ("gemini", "gemini-2.5-pro")]
     assert [(p.name, p.fast_model) for p in orch.llm.active_fast] == [("gemini", "gemini-3.5-flash-lite"), ("openai", "gpt-5-mini")]
+
+
+def test_costs_include_current_spread_without_assuming_zero_for_missing_quotes(client):
+    from backend.core.models import TickSnapshot, utc_now_ms
+    c, _, orch = client
+    c.portal.call(orch.db.connect)
+    sym=orch.config.instruments.symbols[0]
+    spec=orch.specs[sym]
+    orch.config.paper.commission_per_lot=1.
+    orch.config.paper.slippage_points=2.
+    orch.ticks.pop(sym,None)
+    assert orch.paper_costs(sym)["total_cost_per_lot"] is None
+    tick=TickSnapshot(symbol=sym,bid=2000.,ask=2000.3,spread_points=30.,timestamp_ms=utc_now_ms())
+    orch.ticks[sym]=tick
+    row=next(r for r in c.get("/api/setup").json()["costs"]["symbols"] if r["symbol"]==sym)
+    spread=.3/spec.tick_size*spec.tick_value
+    slip=4*spec.point/spec.tick_size*spec.tick_value
+    assert abs(row["spread_cost_per_lot"]-spread)<1e-6
+    assert abs(row["total_cost_per_lot"]-(spread+1.+slip))<1e-6
+    tick.timestamp_ms-=60000
+    assert orch.paper_costs(sym)["total_cost_per_lot"] is None

@@ -453,14 +453,14 @@ async def test_new_cohort_net_r_and_champion_ops_preserve(tmp_path):
         await orch._open_paper_position(
             "XAUUSD", sig, risk_dec, assess, orch.specs["XAUUSD"], 0.65, 0.60, 10.0, books=RAW_BOOKS, veto="REJECT"
         )
-        assert "XAUUSD" in orch.paper_books["raw"].positions
-        baseline = orch.paper_books["raw"].positions["XAUUSD"]
+        assert "XAUUSD" in orch.paper_books["full"].positions
+        baseline = orch.paper_books["full"].positions["XAUUSD"]
         now_s = int(time.time()) + 30
         await orch._update_paper_positions_on_tick(
             TickSnapshot(symbol="XAUUSD", bid=2671.0, ask=2671.10, spread_points=10, timestamp_ms=now_s * 1000),
             now_s,
         )
-        assert "XAUUSD" not in orch.paper_books["raw"].positions
+        assert "XAUUSD" not in orch.paper_books["full"].positions
         rh_trades = await db.list_trades(limit=10, version_id=RAW_VERSION)
         assert len(rh_trades) == 1
         tr = rh_trades[0]

@@ -256,12 +256,8 @@ export const ReportView: React.FC<Props> = ({ onToast }) => {
               onChange={(e) => setBook(e.target.value)}
               className="mono font-semibold px-2.5 py-1.5 rounded-md cockpit-sub border border-[#1F2D45] cursor-pointer focus:outline-none"
             >
-              <option value="RAW">RAW ONLY</option>
-              <option value="ML">RAW + ML ONLY</option>
-              <option value="ML_DL">RAW + ML + DL ONLY</option>
-              <option value="ML_DL_RL1">RAW + ML + DL + RL1 ONLY</option>
-              <option value="ML_DL_RL1_RL2">RAW + ML + DL + RL1 + RL2 ONLY</option>
-              <option value="FULL">ALL AI</option>
+              <option value="FULL">Full Entry</option>
+              <option value="VETO">Full Entry + LLM Veto</option>
               <option value="SHADOW">Challenger · AI Veto</option>
               <option value="SHADOW_RAW">Challenger · Raw</option>
               <option value="LIVE">MT5 Account (Demo / Live)</option>

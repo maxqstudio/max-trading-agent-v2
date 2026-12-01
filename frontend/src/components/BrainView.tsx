@@ -49,7 +49,7 @@ export const BrainView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    const pts: [number, number][] = data.ml_diagnostics.calibration_points || [];
+    const pts: [number, number][] = data.ml_diagnostics.trained ? data.ml_diagnostics.calibration_points || [] : [];
     if (pts.length >= 2) {
       ctx.strokeStyle = '#3B82F6';
       ctx.lineWidth = 2;
@@ -89,6 +89,7 @@ export const BrainView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
         <div>
           <h2 className="text-sm font-bold">4-Pillar Hybrid Brain Inspector (DL + ML + Dual RL)</h2>
           <p className="text-xs text-[#8A9BB5]">Live Thompson Sampling Bandit weights, NumPy 1D-CNN Sequence Net, Calibrated Meta-Labeler & RL-2 Q-Table</p>
+          <p className="text-xs text-[#8A9BB5]">RL learning: closed paper / broker outcomes · {data?.rl_learning?.updates ?? 0} updates</p>
         </div>
         <select
           value={sym}
@@ -183,7 +184,7 @@ export const BrainView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <canvas ref={calibRef} className="w-full rounded cockpit-sub" style={{ height: 165 }} />
             <div className="space-y-2 text-xs">
-              {(data?.ml_diagnostics?.feature_importances || []).slice(0, 6).map((f: any) => (
+              {(data?.ml_diagnostics?.trained ? data.ml_diagnostics.feature_importances || [] : []).slice(0, 6).map((f: any) => (
                 <div key={f.name} className="space-y-0.5">
                   <div className="flex justify-between mono">
                     <span>{human(f.name)}</span>
@@ -202,7 +203,7 @@ export const BrainView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-bold uppercase tracking-wider">RL-2: Q-Learning Dynamic Exit Policy</h3>
             <span className="px-2 py-0.5 rounded bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/40 mono text-xs font-bold">
-              MFE Capture {data?.rl_mfe_capture_pct ?? 68.5}%
+              MFE Capture {data?.rl_mfe_capture_pct == null ? '—' : `${data.rl_mfe_capture_pct}%`}
             </span>
           </div>
           <table className="w-full text-xs text-left border-collapse mono">

@@ -16,6 +16,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { api, useLiveTelemetry } from './api/client';
+import { SignalDiagnostics } from './components/SignalDiagnostics';
 import { BrainView } from './components/BrainView';
 import { EvolutionView } from './components/EvolutionView';
 import { ForensicsView } from './components/ForensicsView';
@@ -235,7 +236,7 @@ export default function App() {
         <aside className="lg:w-52 bg-[#0A101B] border-b lg:border-b-0 lg:border-r border-[#1F2D45] p-2 flex lg:flex-col gap-1 overflow-x-auto shrink-0">
           {[
             { id: 'cockpit' as TabId, label: 'Execution Cockpit', icon: LayoutGrid },
-            { id: 'brain' as TabId, label: 'AI Brain & Regimes', icon: Cpu },
+            { id: 'brain' as TabId, label: 'AI Signal Diagnostics', icon: Cpu },
             { id: 'evolution' as TabId, label: 'Evolution & Challenger', icon: RefreshCw, badge: state?.active_challenger ? 1 : 0 },
             { id: 'research' as TabId, label: 'Training Ground', icon: FlaskConical },
             { id: 'report' as TabId, label: 'Performance Report', icon: BarChart3 },
@@ -374,7 +375,7 @@ export default function App() {
                           <th className="py-1.5 px-2">Side / Lot</th>
                           <th className="py-1.5 px-2">Entry → Live</th>
                           <th className="py-1.5 px-2">P&L</th>
-                          <th className="py-1.5 px-2">RL-2 Exit</th>
+                          <th className="py-1.5 px-2">Exit management</th>
                           <th className="py-1.5 px-2 text-right">Action</th>
                         </tr>
                       </thead>
@@ -469,7 +470,7 @@ export default function App() {
             </>
           )}
 
-          {tab === 'brain' && <BrainView symbols={symbols} />}
+          {tab === 'brain' && <div className="space-y-3"><SignalDiagnostics symbols={symbols} /><PaperCompare /><BrainView symbols={symbols} /></div>}
           {tab === 'evolution' && <EvolutionView onToast={showToast} />}
           {tab === 'research' && <ResearchView onToast={showToast} />}
           {tab === 'report' && (

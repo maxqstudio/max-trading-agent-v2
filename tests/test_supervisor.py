@@ -232,7 +232,7 @@ def test_execution_veto_does_not_mutate_independent_comparison(tmp_path: Path) -
             rd = RiskDecision(True, volume=0.40, adjusted_sl=2600.3, adjusted_tp=2607.8, risk_pct_used=0.5)
             assess = SimpleNamespace(regime=MarketRegime.TRENDING_BULL)
             await orch._open_paper_position(
-                "XAUUSD", _signal(), rd, assess, DEFAULT_SPECS["XAUUSD"], 0.63, 0.58, 20.0, books=("raw",), veto="PENDING"
+                "XAUUSD", _signal(), rd, assess, DEFAULT_SPECS["XAUUSD"], 0.63, 0.58, 20.0, books=("full",), veto="PENDING"
             )
             await orch._supervise_then_finalize("ctx", "XAUUSD", _signal(), rd, assess, DEFAULT_SPECS["XAUUSD"], 0.63, 0.58, 0.34, 20.0, 1.0)
         finally:
@@ -240,5 +240,5 @@ def test_execution_veto_does_not_mutate_independent_comparison(tmp_path: Path) -
 
     asyncio.run(go())
     assert not _queued_opens(orch)
-    assert "XAUUSD" not in orch.paper_books["full"].positions
-    assert orch.paper_books["raw"].positions["XAUUSD"].veto == "PENDING"
+    assert "XAUUSD" not in orch.paper_books["veto"].positions
+    assert orch.paper_books["full"].positions["XAUUSD"].veto == "PENDING"

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check } from 'lucide-react';
 import { api } from '../api/client';
 
@@ -11,6 +11,9 @@ interface CostRow {
   slippage_points: number;
   slippage_source: 'manual' | 'mt5' | 'default';
   mt5_trades: number;
+  spread_cost_per_lot?: number | null;
+  slippage_cost_per_lot?: number | null;
+  total_cost_per_lot?: number | null;
 }
 
 export interface CostsView {
@@ -37,6 +40,14 @@ export const BrokerCostsCard: React.FC<{ costs: CostsView; onSaved: (c: CostsVie
   const [slip, setSlip] = useState(String(costs.manual.slippage_points ?? costs.symbols[0]?.slippage_points ?? 0));
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      api.getSetup().then((data) => onSaved(data.costs)).catch(() => {});
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [onSaved]);
+
+  const amount = (value?: number | null) => value == null ? '—' : value.toFixed(2);
   const save = async () => {
     setBusy(true);
     try {
@@ -104,6 +115,9 @@ export const BrokerCostsCard: React.FC<{ costs: CostsView; onSaved: (c: CostsVie
               <th className="py-1 px-2">Source</th>
               <th className="py-1 px-2 text-right">Slippage</th>
               <th className="py-1 px-2">Source</th>
+              <th className="py-1 px-2 text-right">Spread / lot</th>
+              <th className="py-1 px-2 text-right">Slippage / lot (in + out)</th>
+              <th className="py-1 px-2 text-right">Total cost / lot</th>
               <th className="py-1 px-2 text-right">MT5 trades</th>
             </tr>
           </thead>
@@ -119,12 +133,16 @@ export const BrokerCostsCard: React.FC<{ costs: CostsView; onSaved: (c: CostsVie
                 <td className="py-1 px-2 font-sans" style={{ color: SRC[r.slippage_source].color }}>
                   {SRC[r.slippage_source].label}
                 </td>
+                <td className="py-1 px-2 text-right">{amount(r.spread_cost_per_lot)}</td>
+                <td className="py-1 px-2 text-right">{amount(r.slippage_cost_per_lot)}</td>
+                <td className="py-1 px-2 text-right font-bold" title="Estimated spread + round-trip commission + entry and exit slippage">{amount(r.total_cost_per_lot)}</td>
                 <td className="py-1 px-2 text-right">{r.mt5_trades}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <p className="text-[#8A9BB5]">Total cost is estimated per lot in account currency. Spread follows current Bid/Ask; — means no fresh quote. Spread is already included in execution prices and is not deducted again from P&amp;L.</p>
       <p className="text-[#8A9BB5]">
         Auto commission = entry commission reported by MT5 × 2 (in + out), median of the last 30 trades per market.
       </p>

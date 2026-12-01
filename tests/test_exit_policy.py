@@ -56,11 +56,11 @@ def test_lower_cohorts_share_fixed_profit_lock(tmp_path: Path):
             await orch._open_paper_position(
                 "XAUUSD", SimpleNamespace(side=Side.BUY, strategy_id="s", atr=1.0),
                 SimpleNamespace(volume=0.1, adjusted_sl=2645.1, adjusted_tp=2660.1),
-                SimpleNamespace(regime=MarketRegime.RANGING), orch.specs["XAUUSD"], 0.6, 0.6, 10.0, books=("ml",),
+                SimpleNamespace(regime=MarketRegime.RANGING), orch.specs["XAUUSD"], 0.6, 0.6, 10.0, books=("full",),
             )
             now = int(utc_now_ms() // 1000)
             await orch._update_paper_positions_on_tick(tk(2650.1), now)  # gross $0, net -$0.70: hold
-            assert len(orch.paper_books["ml"].positions) == 1
+            assert len(orch.paper_books["full"].positions) == 1
             for bid in (2653.0, 2654.5, 2651.0):  # +0.58R, +0.88R, then back down
                 await orch._update_paper_positions_on_tick(tk(bid), now)
             return orch.paper_snapshot()
@@ -68,7 +68,7 @@ def test_lower_cohorts_share_fixed_profit_lock(tmp_path: Path):
             await db.close()
 
     snap = asyncio.run(run())
-    for name in ("ml",):
+    for name in ("full",):
         pos = snap["books"][name]["positions"][0]
         assert pos["sl"] >= 2650.1
 

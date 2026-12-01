@@ -178,9 +178,9 @@ def test_paper_cohorts_step_their_stop_at_a_stage(tmp_path):
             await orch._open_paper_position(
                 "XAUUSD", sig, SimpleNamespace(volume=0.1, adjusted_sl=2646.0, adjusted_tp=2662.0),
                 SimpleNamespace(regime=MarketRegime.RANGING), orch.specs["XAUUSD"], 0.6, 0.6, 10.0,
-                books=("raw",), veto="NONE",
+                books=("full",), veto="NONE",
             )
-            p = orch.paper_books["raw"].positions["XAUUSD"]
+            p = orch.paper_books["full"].positions["XAUUSD"]
             assert p.tp_stages == [2655.0]  # 2700 is beyond the final TP
             orch.config.exits.be_at_r = 99.0  # isolate the stage ladder from the profit lock
             orch.config.exits.trail_start_r = 99.0

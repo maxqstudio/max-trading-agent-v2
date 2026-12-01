@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable, Any
 
 import numpy as np
 
@@ -210,6 +211,7 @@ class SequenceConvNet:
         weight_decay: float = 1e-3,
         val_ratio: float = 0.2,
         sample_weight: np.ndarray | None = None,
+        progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, float]:
         """Train with strict chronological train/val split (zero lookahead), AdamW, cosine LR & early stopping."""
         n = len(x)
@@ -245,7 +247,10 @@ class SequenceConvNet:
 
             perm = self.rng.permutation(len(x_tr))
             ep_losses: list[float] = []
-            for start in range(0, len(x_tr), batch_size):
+            for batch, start in enumerate(range(0, len(x_tr), batch_size), 1):
+                if progress and (batch == 1 or batch % 16 == 0):
+                    progress({"stage": "dl_training", "epoch": ep+1, "epochs": epochs,
+                        "batch": batch, "batches": (len(x_tr)+batch_size-1)//batch_size})
                 idx = perm[start : start + batch_size]
                 if len(idx) < 4:
                     continue
@@ -265,6 +270,8 @@ class SequenceConvNet:
                     self.params[k] -= cur_lr * m_hat / (np.sqrt(v_hat) + eps)
 
             last_train_loss = float(np.mean(ep_losses)) if ep_losses else 0.0
+            if progress:
+                progress({"stage": "dl_validation", "epoch": ep+1, "epochs": epochs})
             val_loss, _ = self._compute_loss_and_grads(x_val, yd_val, yv_val)
             self.val_loss_history.append(round(val_loss, 4))
 
