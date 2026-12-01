@@ -163,6 +163,7 @@ export interface LiveStateSnapshot {
   scans_count: number;
   active_thought: string;
   account: AccountState;
+  max_daily_drawdown_pct?: number;
   shadow_equity: number;
   shadow_raw_equity?: number;
   radar: RadarSymbol[];
@@ -205,6 +206,7 @@ export interface PaperPosition {
 
 export interface PaperBook {
   equity: number;
+  day_start_equity?: number;
   positions: PaperPosition[];
   books?: Record<string, { label: string; equity: number; positions: PaperPosition[] }>;
 }

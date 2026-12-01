@@ -1616,7 +1616,12 @@ class TradingOrchestrator:
                     "profit": self._paper_money(p, px), "open_time": p.open_time,
                 })
             books[name] = {"label": PAPER_LABELS[name], "equity": book.equity, "positions": out}
-        return {"equity": paper_balance(self), "positions": [p for b in books.values() for p in b["positions"]], "books": books}
+        return {
+            "equity": paper_balance(self),
+            "day_start_equity": self.paper_books["full"].day_start,
+            "positions": [p for b in books.values() for p in b["positions"]],
+            "books": books,
+        }
 
     async def _manage_open_positions_with_rl_exit(self, now_ms: int) -> None:
         for pos in self.open_positions:
@@ -2046,146 +2051,12 @@ class TradingOrchestrator:
         self, *, window_bars: int | None = None, research: bool = False, dry_run: bool = False,
         persist_audit: bool = True,
     ) -> dict[str, Any]:
-        """Replay bars, run Purged DL+ML calibration, and auto-activate models that beat the OOS gate."""
-        if self.evolution_running:
-            return {"status": "already_running", "message": "Model calibration cycle already in progress"}
-        self.evolution_running = True
-        self.training_phase = "loading_bars"
-        self.training_info = {"status": "running", "started_at_ms": utc_now_ms(),
-            "window_bars": max(300 if research else 600, window_bars or self.config.evolution.train_window_bars),
-            "kind": "Training Ground" if research else "Daily Calibration", "dry_run": dry_run}
-        self._set_training_progress({"stage": "loading_bars"})
-        outcome = "completed"
-        try:
-            limit = max(300 if research else 600, window_bars or self.config.evolution.train_window_bars)
-            bars_map = await self._training_bars(limit)
-            if not bars_map:
-                outcome = "insufficient_bars"
-                return {"status": "insufficient_bars", "message": "Need at least 120 closed M1 bars per symbol"}
+        """Replay bars, run Purged DL+ML calibration, and auto-activate models that pass OOS & safety gates."""
+        from backend.engine.calibration_runner import run_calibration_cycle
 
-            config = self.config
-            champion_version = self.gate.active_snapshot.version_id
-            champion_dl, champion_ml = self.dl_net, self.ml_labeler
-            offset = self.server_offset_sec
-            self.optimizer.backtester.server_offset_sec = offset
-            self.training_phase = "replaying"
-            self._set_training_progress({"stage": "replaying", "bars": sum(map(len, bars_map.values()))})
-            _, replay_trades, (replay_x, _) = await self._training_compute(
-                self.optimizer.backtester.run,
-                bars_map,
-                config,
-                specs=self.specs.copy(),
-                dl_net=champion_dl if champion_dl.trained else None,
-                collect_meta_samples=True,
-            )
-            # Bars use broker server time. The hub and live deal labels use UTC seconds.
-            for trade in replay_trades:
-                trade.open_time -= offset
-                trade.close_time -= offset
-            if not dry_run:
-                await self.experiences.record_replay(replay_trades, replay_x)
-
-            cutoff = self.optimizer.train_cutoff(bars_map) - offset
-            samples = await self.experiences.training_samples(
-                train_cut=cutoff, half_life_days=config.evolution.recency_half_life_days,
-                replay=(replay_trades, replay_x) if dry_run else None,
-                symbols=set(config.instruments.entry_symbols) if config.instruments.entry_symbols is not None else None,
-            )
-            self.training_phase = "training_and_validation"
-            wfo = await self._training_compute(
-                self.optimizer.run, bars_map, config, None,
-                self.specs.copy(), champion_dl, champion_ml, None,
-                ml_samples=samples, report_progress=True,
-            )
-
-            self.training_phase = "saving_results"
-            self._set_training_progress({"stage": "saving_results"})
-            published_snapshot = None
-            calibration_status = None
-            status_message = None
-            if not dry_run:
-                async with self._champion_lock:
-                    if self.config.app.trading_mode == TradingMode.SIMULATOR:
-                        calibration_status = "SIMULATOR_AUDIT"
-                        status_message = "Simulator mode: audit only"
-                    elif self.gate.active_snapshot.version_id != champion_version or self.config is not config:
-                        calibration_status = "CHAMPION_CHANGED"
-                        status_message = "Active version changed during calibration"
-                    elif not (wfo.dl_decision.get("adopted") or wfo.ml_decision.get("adopted")):
-                        calibration_status = "NO_IMPROVEMENT"
-                        status_message = "Existing DL/ML models kept (OOS gate not beaten)"
-                    else:
-                        updated_parts = [
-                            part for part, adopted in (
-                                ("DL", wfo.dl_decision.get("adopted")),
-                                ("ML", wfo.ml_decision.get("adopted")),
-                            )
-                            if adopted
-                        ]
-                        note = f"Auto-calibrated ({' + '.join(updated_parts)})"
-                        gate = deepcopy(self.gate)
-                        published_snapshot = gate.publish_calibrated_models(
-                            config,
-                            wfo.challenger_oos,
-                            note=note,
-                            current_equity=self.account.equity,
-                        )
-                        self._save_version_models(champion_version, self.dl_net, self.ml_labeler)
-                        self._save_version_models(published_snapshot.version_id, wfo.trained_dl, wfo.trained_ml)
-                        await self.db.save_gate_state(gate.snapshots)
-                        self.gate = gate
-                        self.dl_net, self.ml_labeler = wfo.trained_dl, wfo.trained_ml
-                        self.apply_champion_config(gate.active_config)
-                        calibration_status = "CALIBRATED"
-                        status_message = f"Activated {published_snapshot.version_id} ({note})"
-
-            self.training_info["challenger_status"] = calibration_status
-            self.training_info["message"] = status_message
-            result = {
-                "status": "completed",
-                "challenger_status": calibration_status,
-                "calibration_status": calibration_status,
-                "snapshot": published_snapshot.model_dump(mode="json") if published_snapshot else None,
-                "challenger": None,
-                "reflection": None,
-                "dl_train": wfo.dl_train_summary,
-                "ml_train": wfo.ml_train_summary,
-                "dl_decision": wfo.dl_decision,
-                "ml_decision": wfo.ml_decision,
-                "training_bars": {symbol: len(bars) for symbol, bars in bars_map.items()},
-                "train_cut_utc": cutoff,
-            }
-            if research or persist_audit:
-                self._set_training_progress({"stage": "building_audit"})
-                audit = await self._training_compute(
-                    build_training_audit,
-                    result=wfo, bars_by_symbol=bars_map, config=config, champion_dl=champion_dl,
-                    champion_ml=champion_ml, server_offset_sec=offset, window_bars=limit,
-                    dry_run=dry_run, challenger_status=calibration_status,
-                )
-                audit["train_cut_utc"] = cutoff
-                if persist_audit:
-                    await self.db.set_kv("last_research_audit", audit, utc_now_ms())
-                    self.last_research_audit = audit
-                result["audit"] = audit
-            if published_snapshot is not None:
-                await self._log_decision(DecisionEvent(
-                    symbol="CALIBRATION", category="EVOLUTION", tag="MODELS CALIBRATED",
-                    message=f"{published_snapshot.version_id}: {published_snapshot.note} | OOS PF={wfo.challenger_oos.profit_factor:.2f}",
-                ))
-                await self._notify(f"Models calibrated -> {published_snapshot.version_id} ({published_snapshot.note})")
-            return result
-        except asyncio.CancelledError:
-            outcome = "cancelled"
-            raise
-        except Exception:
-            outcome = "failed"
-            logging.getLogger(__name__).exception("Training/evolution failed")
-            raise
-        finally:
-            self.training_info.update(status=outcome, finished_at_ms=utc_now_ms())
-            self.evolution_running = False
-            self.training_phase = None
+        return await run_calibration_cycle(
+            self, window_bars=window_bars, research=research, dry_run=dry_run, persist_audit=persist_audit,
+        )
 
     def _version_model_paths(self, version_id: str) -> tuple[str, str]:
         safe = "".join(ch if (ch.isalnum() or ch in ".-_") else "_" for ch in version_id)
@@ -2279,140 +2150,19 @@ class TradingOrchestrator:
             return restored
 
     async def get_research_status(self) -> dict[str, Any]:
-        """Training Ground / Research Lab status: DB M1 bar coverage, active DL/ML champions, and last OOS audit."""
-        raw_cov = await self.db.get_bar_coverage("M1")
-        target_bars = max(600, self.config.evolution.train_window_bars)
-        offset = self.server_offset_sec
-        coverage = []
-        seen: set[str] = set()
-        for row in raw_cov:
-            sym = str(row["symbol"])
-            if self.config.instruments.entry_symbols is not None and sym not in self.config.instruments.entry_symbols:
-                continue
-            seen.add(sym)
-            n_bars = int(row["bars"] or 0)
-            min_ts = int(row["min_ts"] or 0)
-            max_ts = int(row["max_ts"] or 0)
-            dur = round(max(0.0, (max_ts - min_ts) / 86400.0), 2) if n_bars > 1 else 0.0
-            from_utc = (
-                datetime.fromtimestamp(min_ts - offset, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                if min_ts
-                else "—"
-            )
-            to_utc = (
-                datetime.fromtimestamp(max_ts - offset, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                if max_ts
-                else "—"
-            )
-            coverage.append(
-                {
-                    "symbol": sym,
-                    "bars": n_bars,
-                    "from_utc": from_utc,
-                    "to_utc": to_utc,
-                    "duration_days": dur,
-                    "pct_of_window": round(min(100.0, (n_bars / target_bars) * 100.0), 1),
-                }
-            )
-        selected_symbols = (self.config.instruments.entry_symbols if self.config.instruments.entry_symbols is not None
-                            else self.config.instruments.symbols)
-        for sym in selected_symbols:
-            if sym not in seen:
-                coverage.append(
-                    {
-                        "symbol": sym,
-                        "bars": 0,
-                        "from_utc": "—",
-                        "to_utc": "—",
-                        "duration_days": 0.0,
-                        "pct_of_window": 0.0,
-                    }
-                )
-        audit = self.last_research_audit
-        selected = self.config.instruments.entry_symbols
-        audit_symbols = {row["symbol"] for row in audit.get("coverage", [])} if audit else set()
-        scope_mismatch = bool(audit is not None and selected is not None and
-                              (not audit_symbols or not audit_symbols.issubset(set(selected))))
-        return {
-            "running": self.evolution_running or (
-                self._research_task is not None and not self._research_task.done()
-            ),
-            "phase": self.training_phase,
-            "training": ({**self.training_info, "elapsed_seconds": round(max(0,
-                (self.training_info.get("finished_at_ms", utc_now_ms())-self.training_info["started_at_ms"])/1000), 1)}
-                if self.training_info else None),
-            "last_job": self._research_job,
-            "experiences": await self.experiences.get_stats(),
-            "window_bars_default": target_bars,
-            "recency_half_life_days": self.config.evolution.recency_half_life_days,
-            "dl_min_oos_gain": self.config.evolution.dl_min_oos_gain,
-            "ml_min_oos_gain": self.config.evolution.ml_min_oos_gain,
-            "server_offset_sec": offset,
-            "coverage": coverage,
-            "dl_champion": {
-                "trained": self.dl_net.trained,
-                "val_acc": round(self.dl_net.last_val_accuracy, 4),
-            },
-            "ml_champion": self.ml_labeler.diagnostics(),
-            "last_audit": None if scope_mismatch else audit,
-            "audit_scope_message": "Previous audit used other symbols. Run a new audit for the selected market." if scope_mismatch else None,
-        }
+        from backend.engine.calibration_runner import build_research_status
+
+        return await build_research_status(self)
 
     async def import_research_csv(self, filename: str, content: str) -> dict[str, Any]:
-        """Import an MT5 History Center CSV/TSV file into SQLite bars without triggering live entries."""
-        from backend.evolution.pretrain import parse_mt5_csv_text
+        from backend.engine.calibration_runner import import_csv_history
 
-        parsed = await asyncio.to_thread(
-            parse_mt5_csv_text, filename, content, self.server_offset_sec
-        )
-        if not parsed.bars:
-            raise ValueError(f"No valid M1 OHLC bars found in '{filename}' (skipped {parsed.skipped_rows} rows)")
-        await self.db.save_bars(parsed.bars)
-        self.ensure_symbol(parsed.symbol)
-        # Refresh in-memory tail buffer cleanly (historical backfill only, zero live entries)
-        recent = await self.db.load_recent_bars(parsed.symbol, "M1", limit=BAR_BUFFER)
-        buf = self.bars.setdefault(parsed.symbol, deque(maxlen=BAR_BUFFER))
-        buf.clear()
-        buf.extend(recent)
-        await self._log_decision(
-            DecisionEvent(
-                symbol=parsed.symbol,
-                category="EVOLUTION",
-                tag="CSV IMPORT",
-                message=f"Imported {len(parsed.bars):,} M1 bars for {parsed.symbol} from {filename} (skipped {parsed.skipped_rows})",
-            )
-        )
-        return {
-            "ok": True,
-            "symbol": parsed.symbol,
-            "imported": len(parsed.bars),
-            "skipped": parsed.skipped_rows,
-        }
+        return await import_csv_history(self, filename, content, bar_buffer=BAR_BUFFER)
 
     def start_research_job(self, *, window_bars: int | None, dry_run: bool) -> dict[str, Any]:
-        if self.evolution_running or (self._research_task is not None and not self._research_task.done()):
-            return {"status": "already_running", "message": "Training or evolution cycle already in progress"}
+        from backend.engine.calibration_runner import start_background_calibration
 
-        self._research_job = {"status": "running", "window_bars": window_bars, "dry_run": dry_run}
-
-        async def run() -> None:
-            try:
-                result = await self.run_research_pretrain(window_bars=window_bars, dry_run=dry_run)
-                self._research_job = {
-                    **self._research_job,
-                    **{key: result[key] for key in ("status", "message", "challenger_status") if key in result},
-                }
-            except Exception:
-                logging.getLogger(__name__).exception("Training Ground job failed")
-                self._research_job = {
-                    **self._research_job, "status": "failed",
-                    "message": "Training failed. See the backend log for details.",
-                }
-
-        self._research_task = asyncio.create_task(run(), name="training-ground")
-        self._bg_tasks.add(self._research_task)
-        self._research_task.add_done_callback(self._bg_tasks.discard)
-        return {"status": "started"}
+        return start_background_calibration(self, window_bars=window_bars, dry_run=dry_run)
 
     async def run_research_pretrain(
         self,
@@ -2587,6 +2337,7 @@ class TradingOrchestrator:
             "scans_count": self.scans_count,
             "active_thought": self.active_thought,
             "account": self.account.model_dump(),
+            "max_daily_drawdown_pct": self.config.risk.max_daily_drawdown_pct,
             "shadow_equity": self.shadow_equity,
             "shadow_raw_equity": self.shadow_raw_equity,
             "paper": self.paper_snapshot(),

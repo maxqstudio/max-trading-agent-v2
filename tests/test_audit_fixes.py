@@ -263,6 +263,89 @@ def test_optimizer_keeps_strategy_parameters_frozen_during_calibration() -> None
     assert res.best_config == cfg
 
 
+def test_pick_ml_refuses_adoption_when_oos_setups_insufficient() -> None:
+    from backend.evolution.optimizer import _pick_ml
+
+    class _StubML:
+        trained = True
+
+        def __init__(self, n_samples: int) -> None:
+            self.n_samples = n_samples
+
+        def score(self, ox, oy):
+            return None  # Too few OOS setups
+
+    champ = _StubML(n_samples=100)
+    cand = _StubML(n_samples=500)
+    picked, decision = _pick_ml(champ, cand, np.empty((2, 24)), np.array([0, 1]))
+    assert picked is champ
+    assert decision["adopted"] is False
+    assert "insufficient" in decision["reason"]
+
+
+def test_evaluate_calibration_safety_blocks_oos_regression_and_high_ruin() -> None:
+    from backend.core.models import BacktestMetrics
+    from backend.evolution.optimizer import evaluate_calibration_safety
+
+    champ = BacktestMetrics(total_trades=40, profit_factor=1.10, max_drawdown_pct=2.5, mc_ruin_prob=0.0)
+    # 1. Ruin probability > 5% blocked
+    ok_ruin, _ = evaluate_calibration_safety(
+        BacktestMetrics(total_trades=40, profit_factor=1.25, max_drawdown_pct=2.0, mc_ruin_prob=0.08),
+        champ, champion_trained=True,
+    )
+    assert ok_ruin is False
+
+    # 2. Profit factor regression > 0.05 blocked
+    ok_pf, _ = evaluate_calibration_safety(
+        BacktestMetrics(total_trades=40, profit_factor=0.95, max_drawdown_pct=2.0, mc_ruin_prob=0.0),
+        champ, champion_trained=True,
+    )
+    assert ok_pf is False
+
+    # 3. Max DD regression blocked
+    ok_dd, _ = evaluate_calibration_safety(
+        BacktestMetrics(total_trades=40, profit_factor=1.12, max_drawdown_pct=6.5, mc_ruin_prob=0.0),
+        champ, champion_trained=True, max_dd_cap=3.0,
+    )
+    assert ok_dd is False
+
+    # 4. Non-regressing calibrated model passes
+    ok_good, _ = evaluate_calibration_safety(
+        BacktestMetrics(total_trades=40, profit_factor=1.14, max_drawdown_pct=2.6, mc_ruin_prob=0.0),
+        champ, champion_trained=True, max_dd_cap=3.0,
+    )
+    assert ok_good is True
+
+
+def test_unseen_validation_slice_avoids_champion_training_overlap() -> None:
+    from backend.evolution.optimizer import PurgedWalkForwardOptimizer
+
+    bars = [
+        Bar(symbol="XAUUSD", timeframe="M1", timestamp=1_700_000_000 + i * 60, open=2650.0, high=2651.0, low=2649.0, close=2650.5)
+        for i in range(250)
+    ]
+    champ_cutoff = bars[120].timestamp
+    opt = PurgedWalkForwardOptimizer()
+    sliced, strict = opt._unseen_validation_slice({"XAUUSD": bars}, champ_cutoff)
+    assert strict is True
+    # First 48 bars are indicator context; bar[48] is strictly after champ_cutoff
+    assert sliced["XAUUSD"][48].timestamp > champ_cutoff
+
+
+def test_mql5_bridge_commits_only_after_http_200_and_handles_3digit_gold() -> None:
+    from pathlib import Path
+
+    ea = Path("mql5/MaxTradingBridge.mq5").read_text(encoding="utf-8")
+    assert "void CommitSyncDelivered()" in ea
+    assert "if(code == 200) {\n      CommitSyncDelivered();" in ea or "if(code == 200) {\r\n      CommitSyncDelivered();" in ea
+    # BuildSyncJson must stage g_pendingAckCount instead of clearing g_acks prematurely
+    build_fn = ea.split("string BuildSyncJson() {", 1)[1].split("void ProcessResponse", 1)[0]
+    assert "ArrayResize(g_acks, 0)" not in build_fn
+    assert "g_pendingAckCount = nAcks;" in build_fn
+    assert "EffectiveMaxSpreadPoints(" in ea
+    assert "HardMaxSpreadPoints * 10.0" in ea
+
+
 def test_state_machine_pending_close_timeout_unblocks_missing_ticket() -> None:
     sm = IdempotentOrderStateMachine()
     now_ms = utc_now_ms()

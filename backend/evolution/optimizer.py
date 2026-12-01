@@ -137,6 +137,25 @@ class PurgedWalkForwardOptimizer:
                 gate[sym] = bars[max(0, start - 48):]
         return validation, gate
 
+    def _unseen_validation_slice(
+        self,
+        validation_bars: dict[str, list[Bar]],
+        champion_trained_until_ts: int,
+    ) -> tuple[dict[str, list[Bar]], bool]:
+        """Slice validation bars strictly after the Champion's previous train cutoff to avoid overlap bias."""
+        if champion_trained_until_ts <= 0:
+            return validation_bars, False
+        sliced: dict[str, list[Bar]] = {}
+        for sym, bars in validation_bars.items():
+            idx = bisect_right(bars, champion_trained_until_ts, key=lambda bar: bar.timestamp)
+            unseen_count = len(bars) - idx
+            if unseen_count >= 60:
+                # Keep 48-bar indicator context prefix before the first strictly unseen bar.
+                sliced[sym] = bars[max(0, idx - 48):]
+        if sliced:
+            return sliced, True
+        return validation_bars, False
+
     def run(
         self,
         bars_by_symbol: dict[str, list[Bar]],
@@ -149,6 +168,7 @@ class PurgedWalkForwardOptimizer:
         *,
         ml_samples: tuple[np.ndarray, np.ndarray, np.ndarray],
         progress: Callable[[dict[str, Any]], None] | None = None,
+        champion_trained_until_ts: int = 0,
     ) -> WFOResult:
         def report(stage, **details):
             if progress:
@@ -158,6 +178,7 @@ class PurgedWalkForwardOptimizer:
         sym_specs = specs or DEFAULT_SPECS
         train_bars, holdout_bars = self._split_bars_purged(bars_by_symbol)
         validation_bars, oos_bars = self._split_validation_and_gate(holdout_bars)
+        cmp_validation_bars, strict_unseen = self._unseen_validation_slice(validation_bars, champion_trained_until_ts)
 
         # 1. Train the DL 1D-CNN on historical bars with exponential recency weights.
         hl_days = champion_config.evolution.recency_half_life_days
@@ -201,7 +222,7 @@ class PurgedWalkForwardOptimizer:
         new_dl = SequenceConvNet(seed=int(self.rng.integers(1, 10000)))
         dl_summary = {"train_loss": 0.0, "val_loss": 0.0, "val_acc": 0.0}
         tr_ds = dl_dataset(train_bars, with_weights=True)
-        oos_ds_full = dl_dataset({sym: bars[48:] for sym, bars in validation_bars.items()}, with_weights=False)
+        oos_ds_full = dl_dataset({sym: bars[48:] for sym, bars in cmp_validation_bars.items()}, with_weights=False)
         oos_ds = oos_ds_full[:3] if oos_ds_full is not None else None
         if tr_ds is not None and len(tr_ds[0]) >= champion_config.ai.dl_min_train_samples:
             dl_summary = new_dl.fit(
@@ -212,6 +233,7 @@ class PurgedWalkForwardOptimizer:
         dl_net, dl_decision = _pick_dl(
             champion_dl, new_dl, oos_ds, warm, min_oos_gain=champion_config.evolution.dl_min_oos_gain
         )
+        dl_decision["strict_unseen_validation"] = strict_unseen
 
         # 2. ML Meta-Labeler: trained on multi-day setups sorted chronologically with exponential
         #    time-decay weights, adopted only if OOS Brier beats champion by ``ml_min_oos_gain``.
@@ -222,7 +244,7 @@ class PurgedWalkForwardOptimizer:
         ml_summary["eligible_samples"] = len(mx)
         report("validating_ml")
         _, _, (ox, oy) = self.backtester.run(
-            validation_bars,
+            cmp_validation_bars,
             champion_config,
             specs=sym_specs,
             dl_net=dl_net if dl_net.trained else None,
@@ -232,6 +254,7 @@ class PurgedWalkForwardOptimizer:
         ml_labeler, ml_decision = _pick_ml(
             champion_ml, new_ml, ox, oy, min_oos_gain=champion_config.evolution.ml_min_oos_gain
         )
+        ml_decision["strict_unseen_validation"] = strict_unseen
 
         # 3. Evaluate Champion baseline vs newly calibrated models on Unseen Out-of-Sample split + Monte Carlo.
         #    Strategy parameters are kept frozen during daily model calibration to prevent parameter overfitting.
@@ -337,11 +360,9 @@ def _pick_ml(
         return new, {"adopted": True, "reason": f"first model (OOS Brier {n:.4f})" if n is not None else "first model"}
     c, n = champion.score(ox, oy), new.score(ox, oy)
     if c is None or n is None:
-        # Too few unseen setups to compare. Prefer the model that learned from more setups.
-        more = new.n_samples >= champion.n_samples
-        return (new if more else champion), {
-            "adopted": more,
-            "reason": f"only {len(oy)} out-of-sample setups; trained on {new.n_samples} vs champion {champion.n_samples} setups",
+        return champion, {
+            "adopted": False,
+            "reason": f"insufficient out-of-sample setups ({len(oy)}) to safely compare against active model",
         }
     gain = round(c - n, 5)
     better = gain >= min_oos_gain
@@ -352,3 +373,27 @@ def _pick_ml(
         "champion_brier": c,
         "oos_setups": int(len(oy)),
     }
+
+
+def evaluate_calibration_safety(
+    challenger_oos: BacktestMetrics,
+    champion_oos: BacktestMetrics,
+    *,
+    champion_trained: bool,
+    max_dd_cap: float = 3.0,
+) -> tuple[bool, str]:
+    """Unseen OOS non-regression + Monte Carlo ruin guard before auto-activating calibrated models."""
+    if challenger_oos.mc_ruin_prob > 0.05:
+        return False, f"Blocked by OOS Monte Carlo ruin risk ({challenger_oos.mc_ruin_prob:.1%} > 5.0%)"
+    if challenger_oos.total_trades >= 10 and champion_oos.total_trades >= 10:
+        if challenger_oos.profit_factor < champion_oos.profit_factor - 0.05:
+            return (
+                False,
+                f"Blocked by OOS PF regression ({challenger_oos.profit_factor:.2f} < active {champion_oos.profit_factor:.2f} - 0.05)",
+            )
+        if champion_trained and challenger_oos.max_drawdown_pct > max(champion_oos.max_drawdown_pct + 2.0, max_dd_cap):
+            return (
+                False,
+                f"Blocked by OOS Max DD regression ({challenger_oos.max_drawdown_pct:.2f}% > active {champion_oos.max_drawdown_pct:.2f}%)",
+            )
+    return True, "Passed Unseen OOS non-regression & Monte Carlo ruin check"

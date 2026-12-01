@@ -230,6 +230,7 @@ class ChampionChallengerGate:
         *,
         note: str = "Daily OOS model calibration",
         current_equity: float = 10000.0,
+        trained_until_ts: int = 0,
     ) -> ChampionSnapshot:
         """Publish newly calibrated DL/ML weights as a new versioned snapshot (keeping rollback history)."""
         next_ver = self._next_version_id().split("-cand", 1)[0]
@@ -248,6 +249,7 @@ class ChampionChallengerGate:
             live_trades_since_promo=0,
             live_peak_equity=current_equity,
             live_max_dd_pct=0.0,
+            trained_until_ts=int(trained_until_ts),
         )
         self.snapshots.insert(0, new_snap)
         self.active_config = new_cfg

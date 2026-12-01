@@ -92,14 +92,25 @@ export default function App() {
   const paperPositions = state?.paper?.positions ?? [];
   const activePaperPos = paperPositions.find((p) => p.symbol === activeRadar?.symbol);
   const activePosForChart = toChartPosition(activeMt5Pos, activePaperPos);
-  const eq = state?.account?.equity ?? 10000;
-  const dayPnl = state?.account?.daily_pnl ?? 0;
-  const ddPct = state?.account?.daily_dd_pct ?? 0;
+  const isPaperMode = (state?.trading_mode ?? 'SHADOW_ONLY') === 'SHADOW_ONLY';
+  const paperFloating = paperPositions.reduce((acc, p) => acc + p.profit, 0);
+  const paperBalance = state?.paper?.equity ?? 10000;
+  const paperDayStart = state?.paper?.day_start_equity ?? paperBalance;
+  const paperEq = paperBalance + paperFloating;
+  const paperDayPnl = paperEq - paperDayStart;
+  const paperDdPct = paperDayStart > 0 ? Math.max(0, ((paperDayStart - paperEq) / paperDayStart) * 100) : 0;
+
+  const eq = isPaperMode ? paperEq : (state?.account?.equity ?? 10000);
+  const dayPnl = isPaperMode ? paperDayPnl : (state?.account?.daily_pnl ?? 0);
+  const ddPct = isPaperMode ? paperDdPct : (state?.account?.daily_dd_pct ?? 0);
+  const maxDdPct = state?.max_daily_drawdown_pct ?? 3.0;
+  const ddRatio = maxDdPct > 0 ? Math.min(100, (ddPct / maxDdPct) * 100) : 0;
+  const ddBarColor = ddRatio >= 85 ? 'bg-[#EF4444]' : ddRatio >= 60 ? 'bg-[#F59E0B]' : 'bg-[#10B981]';
   const staleBridge = state ? !state.bridge_connected : !wsConnected;
   const hasMt5Positions = (state?.positions?.length || 0) > 0;
   const floatingTotal = hasMt5Positions
     ? (state?.positions || []).reduce((acc, p) => acc + p.profit, 0)
-    : paperPositions.reduce((acc, p) => acc + p.profit, 0);
+    : paperFloating;
   const rawEaVer = state?.hard_guard?.ea_version;
   const displayVersion = rawEaVer ? `v${rawEaVer.replace(/^v/i, '').replace(/\.0$/, '')}` : 'v2.2';
 
@@ -198,12 +209,12 @@ export default function App() {
         <div className="flex items-center gap-2.5 flex-wrap">
           <div className="flex items-center gap-3.5 px-3 py-1 rounded-md cockpit-card text-xs">
             <div>
-              <div className="text-[#8A9BB5]">Equity</div>
+              <div className="text-[#8A9BB5]">{isPaperMode ? 'Paper Equity' : 'MT5 Equity'}</div>
               <div className="mono font-bold text-sm">${eq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
             </div>
             <div className="h-6 w-px bg-[#1F2D45]" />
             <div>
-              <div className="text-[#8A9BB5]">Day P&L</div>
+              <div className="text-[#8A9BB5]">{isPaperMode ? 'Paper Day P&L' : 'Day P&L'}</div>
               <div className={`mono font-bold text-sm ${dayPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
                 {dayPnl >= 0 ? '+' : ''}${dayPnl.toFixed(2)}
               </div>
@@ -212,10 +223,10 @@ export default function App() {
             <div className="hidden md:block w-28">
               <div className="flex justify-between mono text-xs">
                 <span className="font-sans text-[#8A9BB5]">DD</span>
-                <span className="font-bold">{ddPct.toFixed(2)}% / 3.0%</span>
+                <span className="font-bold">{ddPct.toFixed(2)}% / {maxDdPct.toFixed(1)}%</span>
               </div>
               <div className="w-full h-1.5 rounded-full bg-[#070B12] mt-1 overflow-hidden">
-                <div className="h-full bg-[#10B981]" style={{ width: `${Math.min(100, (ddPct / 3.0) * 100)}%` }} />
+                <div className={`h-full ${ddBarColor}`} style={{ width: `${ddRatio}%` }} />
               </div>
             </div>
           </div>
