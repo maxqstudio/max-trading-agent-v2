@@ -8,7 +8,7 @@ interface Props {
 
 export const EquityCurveCanvas: React.FC<Props> = ({ points, championVersion }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [hoverInfo, setHoverInfo] = useState<string>('Hover chart to inspect Champion vs Shadow');
+  const [hoverInfo, setHoverInfo] = useState<string>('Hover chart to inspect equity & drawdown');
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -31,7 +31,7 @@ export const EquityCurveCanvas: React.FC<Props> = ({ points, championVersion }) 
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
-    const all = data.flatMap((d) => [d.champion_equity, d.shadow_equity]);
+    const all = data.map((d) => d.champion_equity);
     const minV = Math.min(...all) - 20;
     const maxV = Math.max(...all) + 20;
 
@@ -58,16 +58,7 @@ export const EquityCurveCanvas: React.FC<Props> = ({ points, championVersion }) 
       ctx.fillText('$' + (maxV - ((maxV - minV) / 3) * i).toFixed(0), 6, y + 4);
     }
 
-    // Shadow Challenger curve
-    ctx.strokeStyle = '#8B5CF6';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([5, 3]);
-    ctx.beginPath();
-    data.forEach((p, i) => (i === 0 ? ctx.moveTo(xOf(i), yOf(p.shadow_equity)) : ctx.lineTo(xOf(i), yOf(p.shadow_equity))));
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Champion curve + subtle gradient fill
+    // Active equity curve + subtle gradient fill
     ctx.strokeStyle = '#10B981';
     ctx.lineWidth = 2.4;
     ctx.beginPath();
@@ -83,12 +74,9 @@ export const EquityCurveCanvas: React.FC<Props> = ({ points, championVersion }) 
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-4 text-xs">
-        <span className="font-bold">Equity Curve Comparison</span>
+        <span className="font-bold">Account Equity Curve</span>
         <span className="flex items-center gap-1.5 text-[#8A9BB5]">
-          <span className="w-3 h-0.5 bg-[#10B981] inline-block" /> Champion ({championVersion})
-        </span>
-        <span className="flex items-center gap-1.5 text-[#8A9BB5]">
-          <span className="w-3 h-0.5 bg-[#8B5CF6] inline-block" /> Shadow Challenger
+          <span className="w-3 h-0.5 bg-[#10B981] inline-block" /> Active Model ({championVersion})
         </span>
         <span className="ml-auto mono text-[#8A9BB5]">{hoverInfo}</span>
       </div>
@@ -101,7 +89,7 @@ export const EquityCurveCanvas: React.FC<Props> = ({ points, championVersion }) 
           const rect = e.currentTarget.getBoundingClientRect();
           const idx = Math.max(0, Math.min(points.length - 1, Math.round(((e.clientX - rect.left - 58) / Math.max(rect.width - 72, 1)) * (points.length - 1))));
           const pt = points[idx];
-          setHoverInfo(`Champ: $${pt.champion_equity.toFixed(2)} | Shadow: $${pt.shadow_equity.toFixed(2)} | DD: ${pt.daily_dd_pct.toFixed(2)}%`);
+          setHoverInfo(`Equity: $${pt.champion_equity.toFixed(2)} | DD: ${pt.daily_dd_pct.toFixed(2)}%`);
         }}
       />
     </div>

@@ -123,29 +123,15 @@ class TelegramControlBot:
                 await self.orch.trigger_flatten_all("TELEGRAM_KILL")
                 return "EMERGENCY KILL-SWITCH EXECUTED — Flattening all positions!"
             return "Safety Check: Send '/kill confirm' to flatten all MT5 positions & lock engine."
-        if cmd == "/evolve":
+        if cmd in ("/calibrate", "/evolve"):
             res = await self.orch.run_evolution_cycle()
-            return f"Evolution Cycle Result: {res.get('status')}"
-        if cmd == "/approve":
-            cand = self.orch.gate.active_challenger
-            if cand is None:
-                return "No active Challenger awaiting promotion."
-            if cand.status != "PENDING_APPROVAL":
-                min_req = self.orch.config.evolution.shadow_min_trades
-                return f"Cannot promote {cand.version_id}: still {cand.status} ({cand.shadow_trades}/{min_req} shadow trades)."
-            snap = await self.orch.promote_active_challenger(note="Approved via Telegram")
-            if snap:
-                return f"Promoted {snap.version_id} (config + DL/ML) to Active Champion!"
-            return "No active Challenger awaiting promotion."
-        if cmd == "/reject":
-            ok = await self.orch.reject_active_challenger("Rejected via Telegram")
-            return "Challenger rejected." if ok else "No active Challenger to reject."
+            return f"Model Calibration Result: {res.get('calibration_status') or res.get('status')}"
         if cmd == "/rollback":
             snaps = self.orch.gate.snapshots
             prev = next((s for s in snaps if s.status == "ARCHIVED"), None)
             if prev:
                 restored = await self.orch.rollback_champion(prev.version_id, auto=False)
                 if restored:
-                    return f"Rolled back instantly to Champion {restored.version_id} (config + DL/ML)."
+                    return f"Rolled back instantly to {restored.version_id} (config + DL/ML)."
             return "No previous archived snapshot available for rollback."
-        return "Commands: /status /positions /regime /evolve /approve /reject /rollback /pause /resume /kill /unkill"
+        return "Commands: /status /positions /regime /calibrate /rollback /pause /resume /kill /unkill"

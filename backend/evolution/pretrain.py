@@ -503,9 +503,11 @@ def build_training_audit(
     def save_action(decision: dict) -> str:
         if dry_run:
             return "audit only"
+        if decision.get("adopted") and challenger_status == "CALIBRATED":
+            return "activated automatically (OOS gate passed)"
         if decision.get("adopted") and challenger_status == "SHADOWING":
             return "staged in Shadow Arena"
-        return "held by Champion Gate" if decision.get("adopted") else "kept Champion model"
+        return "held (not activated)" if decision.get("adopted") else "kept active model"
 
     warnings = diagnose_overfitting(
         bars_by_symbol,
@@ -536,7 +538,7 @@ def build_training_audit(
             }
         )
 
-    mode_label = "DRY RUN" if dry_run else "TRAIN / CHAMPION GATE"
+    mode_label = "DRY RUN" if dry_run else "DAILY MODEL CALIBRATION"
     audit: dict[str, Any] = {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "window_bars": eff_window,
@@ -554,10 +556,10 @@ def build_training_audit(
             "candidate_oos": dl_candidate_oos,
             "champion_oos": dl_champion_oos,
             "adopted": bool(dl_decision.get("adopted")),
-            "status": "CANDIDATE" if dl_decision.get("adopted") else "KEPT",
+            "status": "ACTIVATED" if (dl_decision.get("adopted") and challenger_status == "CALIBRATED") else ("CANDIDATE" if dl_decision.get("adopted") else "KEPT"),
             "reason": str(dl_decision.get("reason", "no candidate decision")),
             "save_action": save_action(dl_decision),
-            "saved": False,
+            "saved": bool(dl_decision.get("adopted") and challenger_status == "CALIBRATED"),
         },
         "ml": {
             "train_setups": result.ml_train_summary.get("eligible_samples", 0),
@@ -567,10 +569,10 @@ def build_training_audit(
             "champion_brier": round(ml_champion_brier, 5) if ml_champion_brier is not None else None,
             "candidate_acc": round(ml_candidate_acc, 4) if ml_candidate_acc is not None else None,
             "adopted": bool(ml_decision.get("adopted")),
-            "status": "CANDIDATE" if ml_decision.get("adopted") else "KEPT",
+            "status": "ACTIVATED" if (ml_decision.get("adopted") and challenger_status == "CALIBRATED") else ("CANDIDATE" if ml_decision.get("adopted") else "KEPT"),
             "reason": str(ml_decision.get("reason", "no candidate decision")),
             "save_action": save_action(ml_decision),
-            "saved": False,
+            "saved": bool(ml_decision.get("adopted") and challenger_status == "CALIBRATED"),
             "calibration_curve": calibration_rows,
             "ece": calibration_error,
             "feature_importances": (new_ml.feature_importances[:8] if new_ml and new_ml.trained else []),

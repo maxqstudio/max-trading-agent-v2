@@ -86,30 +86,11 @@ def register_paper_routes(api: APIRouter, orch: TradingOrchestrator) -> None:
             "open_positions": len(orch.open_positions),
             **summarize(mt5, orch.account.balance or start),
         })
-        all_shadow = await orch.db.list_trades(limit=5000, is_shadow=True)
-        shadow_veto = [t for t in all_shadow if not t.version_id.endswith("-raw")]
-        shadow_raw = [t for t in all_shadow if t.version_id.endswith("-raw")]
-        challengers = [
-            {
-                "book": "shadow",
-                "label": "Challenger (AI Veto)",
-                "equity": orch.shadow_equity,
-                "open_positions": len(orch.shadow_positions),
-                **summarize(shadow_veto, start),
-            },
-            {
-                "book": "shadow_raw",
-                "label": "Challenger (Raw)",
-                "equity": orch.shadow_raw_equity,
-                "open_positions": len(orch.shadow_raw_positions),
-                **summarize(shadow_raw, start),
-            },
-        ]
         return {
             "rows": rows,
-            "challengers": challengers,
+            "challengers": [],
             "ai_cost_today_usd": ai_cost,
-            "note": "Two exclusive paper modes: Full Entry and Full Entry + LLM. One visible position per setup; LLM approval routes to the veto mode, rejection/unavailability routes to virtual Full Entry only. Outcomes are not parallel ablation cohorts. Original pipeline: RAW -> RL1 -> ML with DL inputs -> Risk -> final LLM veto -> Entry -> RL2. Training uses the original weighted experience sources and online closed outcomes.",
+            "note": "Two exclusive paper modes: Full Entry and Full Entry + LLM. One visible position per setup; LLM approval routes to the veto mode, rejection/unavailability routes to virtual Full Entry only. Original pipeline: RAW -> RL1 -> ML with DL inputs -> Risk -> final LLM veto -> Entry -> RL2. Daily calibration updates ML + DL automatically when OOS loss/Brier improves.",
             "settings": {"exits": orch.config.exits.model_dump()},
         }
 

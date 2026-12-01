@@ -237,7 +237,7 @@ export default function App() {
           {[
             { id: 'cockpit' as TabId, label: 'Execution Cockpit', icon: LayoutGrid },
             { id: 'brain' as TabId, label: 'AI Signal Diagnostics', icon: Cpu },
-            { id: 'evolution' as TabId, label: 'Evolution & Challenger', icon: RefreshCw, badge: state?.active_challenger ? 1 : 0 },
+            { id: 'evolution' as TabId, label: 'Models & Calibration', icon: RefreshCw },
             { id: 'research' as TabId, label: 'Training Ground', icon: FlaskConical },
             { id: 'report' as TabId, label: 'Performance Report', icon: BarChart3 },
             { id: 'journal' as TabId, label: 'Trade Forensics', icon: FileText },
@@ -258,9 +258,6 @@ export default function App() {
               >
                 <Icon className="w-4 h-4 shrink-0" />
                 <span>{item.label}</span>
-                {item.badge ? (
-                  <span className="ml-auto px-1.5 py-0.5 rounded-full bg-[#8B5CF6]/20 text-[#8B5CF6] mono font-bold">{item.badge}</span>
-                ) : null}
               </button>
             );
           })}
@@ -274,13 +271,10 @@ export default function App() {
                 </span>
               </div>
               <div className="flex justify-between"><span className="text-[#8A9BB5]">AI Scans</span><span className="mono font-bold">{state?.scans_count ?? 0}</span></div>
-              <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Paper · AI Supervised</div>
+              <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Paper · AI Pipeline</div>
               {Object.entries(state?.paper?.books ?? {}).map(([key, book]) => (
                 <div key={key} className="flex justify-between gap-2"><span className="text-[#8A9BB5] text-[10px]">{book.label}</span><span className="mono font-bold text-[#F59E0B]">${book.equity.toFixed(0)}</span></div>
               ))}
-              <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Evolution · Challenger</div>
-              <div className="flex justify-between" title="Evolved challenger WITH P0 filters and AI Supervisor veto"><span className="text-[#8A9BB5]">AI Veto</span><span className="mono font-bold text-[#8B5CF6]">${(state?.shadow_equity ?? 10000).toFixed(0)}</span></div>
-              <div className="flex justify-between" title="Pure evolved challenger WITHOUT filters or AI Supervisor veto"><span className="text-[#8A9BB5]">Raw</span><span className="mono font-bold text-[#A3E635]">${(state?.shadow_raw_equity ?? 10000).toFixed(0)}</span></div>
             </div>
           </div>
         </aside>

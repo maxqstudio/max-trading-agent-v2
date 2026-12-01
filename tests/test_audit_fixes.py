@@ -243,6 +243,26 @@ def test_optimizer_ml_validation_passes_trained_dl_net(monkeypatch) -> None:
     assert getattr(validation_dl_args[0], "trained", False) is True
 
 
+def test_optimizer_keeps_strategy_parameters_frozen_during_calibration() -> None:
+    from backend.bridge.simulator import SimulatedMT5Bridge
+    from backend.evolution.optimizer import PurgedWalkForwardOptimizer
+
+    cfg = TradingConfig()
+    cfg.ai.dl_epochs = 2
+    cfg.evolution.monte_carlo_iterations = 20
+    sim = SimulatedMT5Bridge(symbols=["XAUUSD"], seed=42)
+    bars = sim.generate_bootstrap_bars(count=360)
+
+    rng = np.random.default_rng(7)
+    mx = rng.normal(0, 1, size=(100, len(META_FEATURE_NAMES)))
+    my = (mx[:, 0] > 0).astype(np.int64)
+    mw = np.ones(100, dtype=np.float64)
+
+    res = PurgedWalkForwardOptimizer(seed=42).run(bars, cfg, ml_samples=(mx, my, mw))
+    assert res.best_patches == []
+    assert res.best_config == cfg
+
+
 def test_state_machine_pending_close_timeout_unblocks_missing_ticket() -> None:
     sm = IdempotentOrderStateMachine()
     now_ms = utc_now_ms()

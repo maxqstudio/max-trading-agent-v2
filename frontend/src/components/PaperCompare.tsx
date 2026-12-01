@@ -127,7 +127,6 @@ export const PaperCompare: React.FC = () => {
           <tbody className="divide-y divide-[#1F2D45] mono">
             {[
               { title: 'Paper · Full Entry / Final LLM veto', items: (data?.rows ?? []).filter((r) => r.book !== 'mt5') },
-              { title: 'Evolution · Challenger Arena', items: data?.challengers ?? [] },
               { title: 'Broker Account', items: (data?.rows ?? []).filter((r) => r.book === 'mt5') },
             ]
               .filter((g) => g.items.length > 0)

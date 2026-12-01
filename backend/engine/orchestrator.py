@@ -561,7 +561,7 @@ class TradingOrchestrator:
                 )
                 await self._notify(f"AUTO-ROLLBACK TRIGGERED! Restored Champion {rolled.version_id} (config + DL/ML)")
 
-        # 4. Ingest live ticks & update Shadow Arena positions
+        # 4. Ingest live ticks & update Paper positions
         for tk in req.ticks:
             prev = self.ticks.get(tk.symbol)
             self.ticks[tk.symbol] = tk
@@ -570,7 +570,6 @@ class TradingOrchestrator:
                 cur_p = self.buy_pressure.get(tk.symbol, 50)
                 delta = 3 if tk.bid > prev.bid else (-3 if tk.bid < prev.bid else 0)
                 self.buy_pressure[tk.symbol] = max(18, min(84, cur_p + delta))
-            await self._update_shadow_positions_on_tick(tk, now_sec)
             await self._update_paper_positions_on_tick(tk, now_sec)
 
         # Persist what we know about open MT5 positions whenever the set changes, so a position
@@ -705,11 +704,6 @@ class TradingOrchestrator:
         mkt = {"prev_day": prev_day, "htf_m15": htf[0], "htf_h1": htf[1]}
 
         signals = self.suite.scan_all(sym, bar_list, assess.indicators, assess.regime, context=mkt)
-
-        # Also evaluate Challenger in parallel Live Shadow Arena!
-        await self._scan_shadow_challenger(
-            sym, bar_list, assess.indicators, assess.regime, dl_pred, spread_pts, spec, now_sec, htf, ichi_m15, prev_day,
-        )
 
         if not signals:
             await scan_cohorts(self, sym, signals=[], bars=bar_list, assess=assess, spec=spec,
@@ -2052,16 +2046,14 @@ class TradingOrchestrator:
         self, *, window_bars: int | None = None, research: bool = False, dry_run: bool = False,
         persist_audit: bool = True,
     ) -> dict[str, Any]:
-        """Replay bars, train once, and submit the evaluated bundle to the Champion Gate."""
+        """Replay bars, run Purged DL+ML calibration, and auto-activate models that beat the OOS gate."""
         if self.evolution_running:
-            return {"status": "already_running", "message": "Training or evolution cycle already in progress"}
-        if self.gate.active_challenger is not None and not research:
-            return {"status": "candidate_in_review", "challenger": self.gate.active_challenger.model_dump(mode="json")}
+            return {"status": "already_running", "message": "Model calibration cycle already in progress"}
         self.evolution_running = True
         self.training_phase = "loading_bars"
         self.training_info = {"status": "running", "started_at_ms": utc_now_ms(),
             "window_bars": max(300 if research else 600, window_bars or self.config.evolution.train_window_bars),
-            "kind": "Training Ground" if research else "Evolution", "dry_run": dry_run}
+            "kind": "Training Ground" if research else "Daily Calibration", "dry_run": dry_run}
         self._set_training_progress({"stage": "loading_bars"})
         outcome = "completed"
         try:
@@ -2099,59 +2091,63 @@ class TradingOrchestrator:
                 replay=(replay_trades, replay_x) if dry_run else None,
                 symbols=set(config.instruments.entry_symbols) if config.instruments.entry_symbols is not None else None,
             )
-            recent_trades = [] if research else await self.db.list_trades(limit=60, max_close_time=cutoff)
-            reflection = None if research else await self.reflector.reflect(recent_trades, config)
             self.training_phase = "training_and_validation"
             wfo = await self._training_compute(
-                self.optimizer.run, bars_map, config, reflection.patches if reflection else None,
-                self.specs.copy(), champion_dl, champion_ml, config.evolution.param_window_bars,
+                self.optimizer.run, bars_map, config, None,
+                self.specs.copy(), champion_dl, champion_ml, None,
                 ml_samples=samples, report_progress=True,
             )
 
             self.training_phase = "saving_results"
             self._set_training_progress({"stage": "saving_results"})
-            candidate = None
-            candidate_status = None
+            published_snapshot = None
+            calibration_status = None
+            status_message = None
             if not dry_run:
                 async with self._champion_lock:
                     if self.config.app.trading_mode == TradingMode.SIMULATOR:
-                        candidate_status = "SIMULATOR_AUDIT"
-                    elif self.gate.active_challenger is not None:
-                        candidate_status = "CANDIDATE_IN_REVIEW"
+                        calibration_status = "SIMULATOR_AUDIT"
+                        status_message = "Simulator mode: audit only"
                     elif self.gate.active_snapshot.version_id != champion_version or self.config is not config:
-                        candidate_status = "CHAMPION_CHANGED"
-                    elif not (wfo.best_patches or wfo.dl_decision.get("adopted") or wfo.ml_decision.get("adopted")):
-                        candidate_status = "NO_CHANGES"
+                        calibration_status = "CHAMPION_CHANGED"
+                        status_message = "Active version changed during calibration"
+                    elif not (wfo.dl_decision.get("adopted") or wfo.ml_decision.get("adopted")):
+                        calibration_status = "NO_IMPROVEMENT"
+                        status_message = "Existing DL/ML models kept (OOS gate not beaten)"
                     else:
-                        candidate_gate = deepcopy(self.gate)
-                        candidate = candidate_gate.submit_candidate(
-                            candidate_config=wfo.best_config,
-                            patches=wfo.best_patches,
-                            challenger_oos=wfo.challenger_oos,
-                            champion_oos=wfo.champion_oos,
-                            source="HYBRID" if reflection and reflection.patches else "WFO",
-                            reflection_id=reflection.report_id if reflection else None,
+                        updated_parts = [
+                            part for part, adopted in (
+                                ("DL", wfo.dl_decision.get("adopted")),
+                                ("ML", wfo.ml_decision.get("adopted")),
+                            )
+                            if adopted
+                        ]
+                        note = f"Auto-calibrated ({' + '.join(updated_parts)})"
+                        gate = deepcopy(self.gate)
+                        published_snapshot = gate.publish_calibrated_models(
+                            config,
+                            wfo.challenger_oos,
+                            note=note,
+                            current_equity=self.account.equity,
                         )
-                        candidate_status = candidate.status
-                        if candidate.status == "SHADOWING":
-                            self._save_version_models(candidate.version_id, wfo.trained_dl, wfo.trained_ml)
-                        await self.db.save_challenger(candidate)
-                        self.gate = candidate_gate
-                        if candidate.status == "SHADOWING":
-                            self.shadow_suite = StrategySuite.from_config(wfo.best_config)
-                            self.shadow_dl_net = wfo.trained_dl
-                            self.shadow_ml_labeler = wfo.trained_ml
+                        self._save_version_models(champion_version, self.dl_net, self.ml_labeler)
+                        self._save_version_models(published_snapshot.version_id, wfo.trained_dl, wfo.trained_ml)
+                        await self.db.save_gate_state(gate.snapshots)
+                        self.gate = gate
+                        self.dl_net, self.ml_labeler = wfo.trained_dl, wfo.trained_ml
+                        self.apply_champion_config(gate.active_config)
+                        calibration_status = "CALIBRATED"
+                        status_message = f"Activated {published_snapshot.version_id} ({note})"
 
-            self.training_info["challenger_status"] = candidate_status
-            self.training_info["message"] = candidate.rejection_reason if candidate else None
-            if reflection is not None:
-                reflection.gate_status = "IN_SHADOW" if candidate_status == "SHADOWING" else "REJECTED"
-                await self.db.save_reflection(reflection)
+            self.training_info["challenger_status"] = calibration_status
+            self.training_info["message"] = status_message
             result = {
                 "status": "completed",
-                "challenger_status": candidate_status,
-                "challenger": candidate.model_dump(mode="json") if candidate else None,
-                "reflection": reflection.model_dump(mode="json") if reflection else None,
+                "challenger_status": calibration_status,
+                "calibration_status": calibration_status,
+                "snapshot": published_snapshot.model_dump(mode="json") if published_snapshot else None,
+                "challenger": None,
+                "reflection": None,
                 "dl_train": wfo.dl_train_summary,
                 "ml_train": wfo.ml_train_summary,
                 "dl_decision": wfo.dl_decision,
@@ -2159,26 +2155,25 @@ class TradingOrchestrator:
                 "training_bars": {symbol: len(bars) for symbol, bars in bars_map.items()},
                 "train_cut_utc": cutoff,
             }
-            if research:
+            if research or persist_audit:
                 self._set_training_progress({"stage": "building_audit"})
                 audit = await self._training_compute(
                     build_training_audit,
                     result=wfo, bars_by_symbol=bars_map, config=config, champion_dl=champion_dl,
                     champion_ml=champion_ml, server_offset_sec=offset, window_bars=limit,
-                    dry_run=dry_run, challenger_status=candidate_status,
+                    dry_run=dry_run, challenger_status=calibration_status,
                 )
                 audit["train_cut_utc"] = cutoff
                 if persist_audit:
                     await self.db.set_kv("last_research_audit", audit, utc_now_ms())
                     self.last_research_audit = audit
                 result["audit"] = audit
-            if candidate is not None:
+            if published_snapshot is not None:
                 await self._log_decision(DecisionEvent(
-                    symbol="EVOLUTION", category="EVOLUTION", tag=f"WFO {candidate.status}",
-                    message=f"{candidate.version_id} | OOS PF={candidate.oos_metrics.profit_factor:.2f} | "
-                            f"{candidate.rejection_reason or 'Staged in Shadow Arena'}",
+                    symbol="CALIBRATION", category="EVOLUTION", tag="MODELS CALIBRATED",
+                    message=f"{published_snapshot.version_id}: {published_snapshot.note} | OOS PF={wfo.challenger_oos.profit_factor:.2f}",
                 ))
-                await self._notify(f"Evolution cycle {candidate.version_id}: {candidate.status}")
+                await self._notify(f"Models calibrated -> {published_snapshot.version_id} ({published_snapshot.note})")
             return result
         except asyncio.CancelledError:
             outcome = "cancelled"

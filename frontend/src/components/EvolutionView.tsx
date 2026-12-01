@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, Check, X, RotateCcw } from 'lucide-react';
+import { RefreshCw, RotateCcw, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { api } from '../api/client';
 import { EquityCurveCanvas } from './EquityCurveCanvas';
 import { human } from '../labels';
@@ -17,7 +17,7 @@ export const EvolutionView: React.FC<Props> = ({ onToast }) => {
       const res = await api.getEvolution();
       setEvo(res);
     } catch {
-      // ignore
+      // ignore transient errors
     }
   };
 
@@ -27,134 +27,109 @@ export const EvolutionView: React.FC<Props> = ({ onToast }) => {
     return () => window.clearInterval(t);
   }, []);
 
-  const runCycle = async () => {
+  const runCalibration = async () => {
     setBusy(true);
     try {
       const res = await api.runEvolution();
-      onToast(`Evolution cycle: ${human(res.status)}`);
+      onToast(`Model calibration: ${human(res.calibration_status || res.status)}`);
       await load();
     } catch (e: any) {
-      onToast(`Evolution error: ${e.message}`);
+      onToast(`Calibration error: ${e.message}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const cand = evo?.active_challenger;
   const activeSnap = evo?.active_snapshot;
+  const dl = evo?.dl_champion;
+  const ml = evo?.ml_champion;
+  const lastAudit = evo?.last_audit;
 
   return (
     <div className="space-y-3">
       <div className="cockpit-card rounded-lg p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-bold">Champion vs Shadow Challenger — 4-Stage Anti-Overfit Gate</h2>
-            <p className="text-xs text-[#8A9BB5]">Purged WFO + DL/ML Retrain → 1,000× Monte Carlo Stress → Live Shadow Arena → Operator Approval → Promote & Auto-Rollback</p>
+            <h2 className="text-sm font-bold">Daily Model Auto-Calibration (ML + DL) &amp; Version Snapshots</h2>
+            <p className="text-xs text-[#8A9BB5]">
+              Strategy parameters stay frozen to prevent overfitting. Every 24h, 1D-CNN (DL) and Meta-Labeler (ML) re-calibrate on rolling bars + closed outcomes and auto-activate when OOS loss / Brier improves.
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               disabled={busy || evo?.running}
-              onClick={runCycle}
+              onClick={runCalibration}
               className="px-3 py-1.5 rounded-md bg-[#3B82F6] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${busy || evo?.running ? 'animate-spin' : ''}`} />
-              <span>{busy || evo?.running ? 'Running WFO + MC...' : 'Run Evolution Cycle'}</span>
+              <span>{busy || evo?.running ? 'Calibrating ML + DL...' : 'Calibrate Models Now'}</span>
             </button>
           </div>
         </div>
 
         <EquityCurveCanvas
           points={evo?.equity_curve || []}
-          championVersion={activeSnap?.version_id || 'v1.0'}
+          championVersion={activeSnap?.version_id || 'v2.2'}
         />
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-        <div className="xl:col-span-7 cockpit-card rounded-lg p-3.5 space-y-3">
-          <div className="flex items-center justify-between flex-wrap gap-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider">Head-to-Head Arena & Parameter Diff</h3>
-            {cand && (
-              <div className="flex gap-2">
-                <button
-                  disabled={cand.status !== 'PENDING_APPROVAL'}
-                  title={
-                    cand.status === 'PENDING_APPROVAL'
-                      ? 'Promote this validated Challenger (config + DL/ML weights) to Champion'
-                      : `Must finish Live Shadow Arena first (${cand.shadow_trades} shadow trades so far)`
-                  }
-                  onClick={async () => {
-                    try {
-                      await api.approveChallenger();
-                      onToast(`Promoted ${cand.version_id} to Champion!`);
-                      load();
-                    } catch (e: any) {
-                      onToast(`Promotion refused: ${e.message}`);
-                    }
-                  }}
-                  className="px-2.5 py-1 rounded bg-[#10B981] text-white text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                >
-                  <Check className="w-3.5 h-3.5" />{' '}
-                  {cand.status === 'PENDING_APPROVAL' ? 'Approve & Promote' : `Shadowing (${cand.shadow_trades})`}
-                </button>
-                <button
-                  onClick={async () => {
-                    await api.rejectChallenger();
-                    onToast('Challenger rejected');
-                    load();
-                  }}
-                  className="px-2.5 py-1 rounded cockpit-sub text-xs font-bold flex items-center gap-1 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" /> Reject
-                </button>
+        <div className="xl:col-span-6 cockpit-card rounded-lg p-3.5 space-y-3">
+          <h3 className="text-xs font-bold uppercase tracking-wider">Active Model State ({activeSnap?.version_id || 'v2.2'})</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+            <div className="p-3 rounded cockpit-sub space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="font-bold">Pillar 1 · 1D-CNN (DL)</span>
+                {dl?.trained ? (
+                  <span className="inline-flex items-center gap-1 text-[#10B981] font-bold"><CheckCircle2 className="w-3.5 h-3.5" /> ACTIVE</span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[#F59E0B] font-bold"><AlertTriangle className="w-3.5 h-3.5" /> UNTRAINED</span>
+                )}
               </div>
-            )}
+              <div className="mono text-[#8A9BB5]">Val Accuracy: <b className="text-[#E6EDF7]">{dl?.trained ? `${(dl.val_acc * 100).toFixed(1)}%` : '—'}</b></div>
+              <div className="text-[11px] text-[#8A9BB5]">Feeds directional + volatility features into ML &amp; RL-2.</div>
+            </div>
+
+            <div className="p-3 rounded cockpit-sub space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="font-bold">Pillar 2 · Meta-Labeler (ML)</span>
+                {ml?.trained ? (
+                  <span className="inline-flex items-center gap-1 text-[#10B981] font-bold"><CheckCircle2 className="w-3.5 h-3.5" /> ACTIVE</span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[#F59E0B] font-bold"><AlertTriangle className="w-3.5 h-3.5" /> UNTRAINED</span>
+                )}
+              </div>
+              <div className="mono text-[#8A9BB5]">
+                OOS Brier: <b className="text-[#E6EDF7]">{ml?.trained ? ml.brier_score.toFixed(4) : '—'}</b> · Samples: <b className="text-[#E6EDF7]">{ml?.samples ?? 0}</b>
+              </div>
+              <div className="text-[11px] text-[#8A9BB5]">Calibrated P(win) entry filter &amp; half-Kelly risk scaling.</div>
+            </div>
           </div>
 
-          {cand ? (
-            <>
-              <table className="w-full text-xs text-left border-collapse mono">
-                <thead>
-                  <tr className="border-b border-[#1F2D45] text-[#8A9BB5] font-sans">
-                    <th className="py-1.5">Metric</th>
-                    <th className="py-1.5">Champion ({cand.parent_version_id})</th>
-                    <th className="py-1.5">Challenger ({cand.version_id})</th>
-                    <th className="py-1.5">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1F2D45]">
-                  <tr><td className="py-1.5 font-sans">OOS Profit Factor</td><td>{cand.champion_oos_metrics.profit_factor.toFixed(2)}</td><td className="text-[#8B5CF6] font-bold">{cand.oos_metrics.profit_factor.toFixed(2)}</td><td>{human(cand.status)}</td></tr>
-                  <tr><td className="py-1.5 font-sans">OOS Sharpe</td><td>{cand.champion_oos_metrics.sharpe_ratio.toFixed(2)}</td><td className="text-[#8B5CF6] font-bold">{cand.oos_metrics.sharpe_ratio.toFixed(2)}</td><td>{cand.oos_metrics.total_trades} trades</td></tr>
-                  <tr><td className="py-1.5 font-sans">Monte Carlo P95 DD</td><td>{cand.champion_oos_metrics.mc_p95_dd_pct.toFixed(2)}%</td><td className="text-[#10B981] font-bold">{cand.oos_metrics.mc_p95_dd_pct.toFixed(2)}%</td><td>Ruin {(cand.oos_metrics.mc_ruin_prob * 100).toFixed(1)}%</td></tr>
-                  <tr><td className="py-1.5 font-sans">Live Shadow Arena</td><td>—</td><td className="text-[#06B6D4] font-bold">{cand.shadow_trades}t ({cand.shadow_pnl_r >= 0 ? '+' : ''}{cand.shadow_pnl_r}R)</td><td>PF {cand.shadow_pf.toFixed(2)}</td></tr>
-                </tbody>
-              </table>
-              <div className="p-2.5 rounded cockpit-sub mono text-xs space-y-1">
-                {(cand.patches || []).map((p: any) => (
-                  <div key={p.path}>
-                    <span className="text-[#8A9BB5]">{p.path}: </span>
-                    <span className="text-[#EF4444]">{p.old_value}</span>
-                    <span> → </span>
-                    <span className="text-[#10B981] font-bold">{p.new_value}</span>
-                  </div>
-                ))}
+          {lastAudit && (
+            <div className="p-2.5 rounded cockpit-sub text-xs space-y-1">
+              <div className="font-bold text-[#8A9BB5] uppercase text-[10px] tracking-wider">Last Calibration Audit ({lastAudit.generated_utc})</div>
+              <div className="mono text-[#E6EDF7]">
+                DL: {lastAudit.dl?.status || '—'} ({lastAudit.dl?.reason || '—'})
               </div>
-            </>
-          ) : (
-            <div className="p-4 rounded cockpit-sub text-xs text-[#8A9BB5]">
-              No active Challenger in Shadow Arena. Click <b>Run Evolution Cycle</b> to execute Purged WFO + DL/ML retrain + LLM post-mortem reflection.
+              <div className="mono text-[#E6EDF7]">
+                ML: {lastAudit.ml?.status || '—'} ({lastAudit.ml?.reason || '—'})
+              </div>
             </div>
           )}
         </div>
 
-        <div className="xl:col-span-5 cockpit-card rounded-lg p-3.5 space-y-2.5">
-          <h3 className="text-xs font-bold uppercase tracking-wider">Immutable Champion Snapshots</h3>
+        <div className="xl:col-span-6 cockpit-card rounded-lg p-3.5 space-y-2.5">
+          <h3 className="text-xs font-bold uppercase tracking-wider">Model Version Snapshots &amp; Instant Rollback</h3>
           <div className="space-y-2 max-h-72 overflow-y-auto">
             {(evo?.snapshots || []).map((s: any) => (
               <div key={s.version_id} className="p-2.5 rounded cockpit-sub flex items-center justify-between gap-2 text-xs">
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="mono font-bold">{s.version_id}</span>
-                    <span className={`px-1.5 py-0.5 rounded font-bold ${s.status === 'ACTIVE' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#3B82F6]/15 text-[#3B82F6]'}`}>{human(s.status)}</span>
+                    <span className={`px-1.5 py-0.5 rounded font-bold ${s.status === 'ACTIVE' ? 'bg-[#10B981]/15 text-[#10B981]' : 'bg-[#3B82F6]/15 text-[#3B82F6]'}`}>
+                      {human(s.status)}
+                    </span>
                   </div>
                   <div className="text-[#8A9BB5] mt-0.5">{s.note}</div>
                 </div>
@@ -173,26 +148,6 @@ export const EvolutionView: React.FC<Props> = ({ onToast }) => {
               </div>
             ))}
           </div>
-        </div>
-      </div>
-
-      <div className="cockpit-card rounded-lg p-3.5 space-y-2.5">
-        <h3 className="text-xs font-bold uppercase tracking-wider">LLM Post-Mortem Reflection Reports</h3>
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-          {(evo?.reflections || []).length === 0 ? (
-            <div className="text-xs text-[#8A9BB5] p-3 rounded cockpit-sub">No post-mortem reflections yet. Trigger an evolution cycle to generate one.</div>
-          ) : (
-            (evo?.reflections || []).map((r: any) => (
-              <div key={r.report_id} className="p-3 rounded cockpit-sub space-y-1.5 text-xs">
-                <div className="flex justify-between mono">
-                  <span className="font-bold">{r.report_id} • {r.provider}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-[#8B5CF6]/20 text-[#8B5CF6] font-bold">{r.gate_status}</span>
-                </div>
-                <div className="font-medium">{r.finding}</div>
-                <div className="text-[#8A9BB5] mono">{r.evidence}</div>
-              </div>
-            ))
-          )}
         </div>
       </div>
     </div>
