@@ -501,7 +501,7 @@ export default function App() {
                             </tr>
                           ))}
                           {(state?.positions || []).length === 0 && paperPositions.length === 0 ? (
-                            <tr><td colSpan={6} className="py-6 text-center text-[#8A9BB5]">No open positions — AI actively hunting M1 setups...</td></tr>
+                            <tr><td colSpan={6} className="py-6 text-center text-[#8A9BB5]">No open positions — AI actively hunting {state?.primary_timeframe || 'M1'} setups...</td></tr>
                           ) : (
                             (state?.positions || []).map((p) => (
                               <tr key={p.ticket}>
