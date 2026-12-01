@@ -354,3 +354,4 @@ class ChampionSnapshot(BaseModel):
     live_trades_since_promo: int = 0
     live_peak_equity: float = 10000.0
     live_max_dd_pct: float = 0.0
+    trained_until_ts: int = 0

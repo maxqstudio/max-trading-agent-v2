@@ -69,10 +69,10 @@ def test_ml_champion_kept_without_enough_evidence_or_when_better():
     assert picked is good and dec["adopted"] is True
     small = CalibratedMetaLabeler()
     small.fit_purged_walk_forward(x[:40], y[:40])
-    picked, dec = _pick_ml(good, small, x[:3], y[:3])  # too few unseen setups: more training data wins
+    picked, dec = _pick_ml(good, small, x[:3], y[:3])  # too few unseen setups: always keep active champion
     assert picked is good and dec["adopted"] is False
     picked, dec = _pick_ml(small, good, x[:3], y[:3])
-    assert picked is good and dec["adopted"] is True
+    assert picked is small and dec["adopted"] is False
 
 
 def test_training_window_reads_days_of_bars_from_database(tmp_path: Path):

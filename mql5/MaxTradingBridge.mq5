@@ -4,7 +4,7 @@
 //| Zero-DLL Local HTTP/JSON Bridge + Independent Hard Risk Guard    |
 //+------------------------------------------------------------------+
 #property copyright "Max Trading Agent v2"
-#property version   "2.22"
+#property version   "2.23"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -71,6 +71,56 @@ struct AckItem {
    string message;
 };
 AckItem        g_acks[];
+
+//--- Pending Sync Commit State (committed ONLY after HTTP 200 OK)
+int            g_pendingAckCount       = 0;
+datetime       g_pendingBarTime[];
+int            g_pendingBackfillIdx    = -1;
+int            g_pendingBackfillCopied = 0;
+bool           g_pendingBackfillShort  = false;
+datetime       g_pendingSpecPush       = 0;
+datetime       g_pendingCalendarPush   = 0;
+
+double EffectiveMaxSpreadPoints(const string symLog, const int digs) {
+   // 3-digit Gold/Metals (point=0.001) report $0.25 spread as 250 pts vs 25 pts on 2-digit brokers.
+   string up = symLog;
+   StringToUpper(up);
+   if(digs == 3 && (StringFind(up, "XAU") >= 0 || StringFind(up, "XAG") >= 0 || StringFind(up, "GOLD") >= 0)) {
+      return HardMaxSpreadPoints * 10.0;
+   }
+   return HardMaxSpreadPoints;
+}
+
+void CommitSyncDelivered() {
+   // 1. Remove only the delivered prefix of g_acks
+   if(g_pendingAckCount > 0) {
+      int total = ArraySize(g_acks);
+      int remain = MathMax(0, total - g_pendingAckCount);
+      for(int i = 0; i < remain; i++) {
+         g_acks[i] = g_acks[i + g_pendingAckCount];
+      }
+      ArrayResize(g_acks, remain);
+      g_pendingAckCount = 0;
+   }
+   // 2. Commit delivered closed-bar timestamps
+   int nBar = MathMin(ArraySize(g_lastBarTime), ArraySize(g_pendingBarTime));
+   for(int i = 0; i < nBar; i++) {
+      if(g_pendingBarTime[i] > g_lastBarTime[i]) g_lastBarTime[i] = g_pendingBarTime[i];
+   }
+   // 3. Commit delivered historical backfill chunk
+   if(g_pendingBackfillIdx >= 0 && g_pendingBackfillIdx < ArraySize(g_backfillRemaining)) {
+      g_backfillRetries[g_pendingBackfillIdx] = 0;
+      g_backfillRemaining[g_pendingBackfillIdx] = MathMax(0, g_backfillRemaining[g_pendingBackfillIdx] - g_pendingBackfillCopied);
+      g_backfillShortPage[g_pendingBackfillIdx] = g_pendingBackfillShort;
+      g_backfillPartialRetries[g_pendingBackfillIdx] = 0;
+      g_pendingBackfillIdx = -1;
+      g_pendingBackfillCopied = 0;
+      g_pendingBackfillShort = false;
+   }
+   // 4. Commit periodic spec & calendar timestamps
+   if(g_pendingSpecPush > 0) { g_lastSpecPush = g_pendingSpecPush; g_pendingSpecPush = 0; }
+   if(g_pendingCalendarPush > 0) { g_lastCalendarPush = g_pendingCalendarPush; g_pendingCalendarPush = 0; }
+}
 
 //+------------------------------------------------------------------+
 //| Helper: Check/Record Idempotent Order ID                         |
@@ -294,13 +344,14 @@ void ExecuteCommand(const string obj) {
       double ask    = SymbolInfoDouble(symBrok, SYMBOL_ASK);
       double bid    = SymbolInfoDouble(symBrok, SYMBOL_BID);
       double spPts  = (pt > 0.0) ? (ask - bid) / pt : 0.0;
-      if(spPts > HardMaxSpreadPoints) {
+      double maxSp  = EffectiveMaxSpreadPoints(symLog, digs);
+      if(spPts > maxSp) {
          PushAck(cid, "REJECTED", 0, 0.0, 0.0, 0.0, 9004, "MQL5 HardMaxSpreadPoints exceeded");
          return;
       }
 
       g_trade.SetExpertMagicNumber(MagicNumber);
-      g_trade.SetDeviationInPoints(25);
+      g_trade.SetDeviationInPoints((maxSp > HardMaxSpreadPoints) ? 250 : 25);
       g_trade.SetTypeFilling(DetectFillingMode(symBrok));
 
       double normSl = (sl > 0.0) ? NormalizeDouble(sl, digs) : 0.0;
@@ -338,7 +389,7 @@ bool HasCurrency(string &list[], const string c) {
 string BuildCalendarJson() {
    if(!SendNewsCalendar) return "";
    if(g_lastCalendarPush != 0 && TimeGMT() - g_lastCalendarPush < 900) return "";
-   g_lastCalendarPush = TimeGMT();
+   g_pendingCalendarPush = TimeGMT();
    long offset = ServerUtcOffsetSec();
    string curr[];
    for(int i = 0; i < ArraySize(g_logical); i++) {
@@ -433,6 +484,13 @@ string BuildBrokerClosesJson(const long serverOffset) {
 }
 
 string BuildSyncJson() {
+   g_pendingAckCount = 0;
+   g_pendingBackfillIdx = -1;
+   g_pendingBackfillCopied = 0;
+   g_pendingBackfillShort = false;
+   g_pendingSpecPush = 0;
+   g_pendingCalendarPush = 0;
+
    double bal   = AccountInfoDouble(ACCOUNT_BALANCE);
    double eq    = AccountInfoDouble(ACCOUNT_EQUITY);
    double marg  = AccountInfoDouble(ACCOUNT_MARGIN);
@@ -462,7 +520,7 @@ string BuildSyncJson() {
    j += "\"hard_max_positions\":" + IntegerToString(HardMaxPositions) + ",";
    j += "\"heartbeat_timeout_sec\":" + IntegerToString(HeartbeatTimeoutSec) + ",";
    j += "\"order_ttl_ms\":" + IntegerToString(DefaultOrderTTLMs) + ",";
-   j += "\"ea_version\":\"2.2.2\",\"synced\":true},";
+   j += "\"ea_version\":\"2.2.3\",\"synced\":true},";
    j += "\"server_utc_offset_sec\":" + IntegerToString(ServerUtcOffsetSec()) + ",";
    j += BuildCalendarJson();
    j += BuildBrokerClosesJson(ServerUtcOffsetSec());
@@ -484,10 +542,12 @@ string BuildSyncJson() {
    }
    j += "],";
 
-   // Closed M1 Bars (live newly closed bars only — never fire entries on old backfill!)
+   // Closed M1 Bars (live newly closed bars only — committed after HTTP 200 OK!)
    j += "\"closed_bars\":[";
    bool firstBar = true;
+   ArrayResize(g_pendingBarTime, nSym);
    for(int i = 0; i < nSym; i++) {
+      g_pendingBarTime[i] = g_lastBarTime[i];
       string bs = g_broker[i];
       int digs  = (int)SymbolInfoInteger(bs, SYMBOL_DIGITS);
       MqlRates rates[];
@@ -506,12 +566,12 @@ string BuildSyncJson() {
               ",\"close\":" + DoubleToString(rates[k].close, digs) +
               ",\"volume\":" + IntegerToString((long)rates[k].tick_volume) +
               ",\"spread_points\":" + IntegerToString(rates[k].spread) + "}";
-         g_lastBarTime[i] = rates[k].time;
+         g_pendingBarTime[i] = rates[k].time;
       }
    }
    j += "],";
 
-   // Chunked Startup Historical M1 Backfill (newest -> oldest so live chart candles never disappear!)
+   // Chunked Startup Historical M1 Backfill (newest -> oldest; committed after HTTP 200 OK!)
    j += "\"history_bars\":[";
    bool firstHist = true;
    int chunkBudget = BackfillChunkSize > 0 ? BackfillChunkSize : 500;
@@ -536,16 +596,9 @@ string BuildSyncJson() {
          }
          continue;
       }
-      g_backfillRetries[i] = 0;
-      g_backfillRemaining[i] = MathMax(0, g_backfillRemaining[i] - copied);
-      if(copied < take) {
-         // The returned bars are contiguous; resume at the next older shift and retry a stalled page 3 times.
-         g_backfillShortPage[i] = true;
-         g_backfillPartialRetries[i] = 0;
-      } else {
-         g_backfillShortPage[i] = false;
-         g_backfillPartialRetries[i] = 0;
-      }
+      g_pendingBackfillIdx = i;
+      g_pendingBackfillCopied = copied;
+      g_pendingBackfillShort = (copied < take);
       ArraySetAsSeries(hRates, false);
       for(int k = 0; k < copied; k++) {
          if(!firstHist) j += ",";
@@ -562,11 +615,11 @@ string BuildSyncJson() {
    }
    j += "],";
 
-   // Symbol Specs (sent on init and every 60s)
+   // Symbol Specs (sent on init and every 60s; committed after HTTP 200 OK!)
    j += "\"symbol_specs\":[";
    bool sendSpecs = (TimeGMT() - g_lastSpecPush >= 60 || g_lastSpecPush == 0);
    if(sendSpecs) {
-      g_lastSpecPush = TimeGMT();
+      g_pendingSpecPush = TimeGMT();
       for(int i = 0; i < nSym; i++) {
          string bs = g_broker[i];
          if(i > 0) j += ",";
@@ -630,7 +683,7 @@ string BuildSyncJson() {
            "\"error_code\":" + IntegerToString(g_acks[i].error_code) + "," +
            "\"message\":\"" + EscapeJson(g_acks[i].message) + "\"}";
    }
-   ArrayResize(g_acks, 0);
+   g_pendingAckCount = nAcks;
    j += "]}";
    return j;
 }
@@ -794,7 +847,7 @@ int OnInit() {
    g_dayStartDate        = TimeGMT();
    g_lastPythonHeartbeat = TimeGMT();
    EventSetMillisecondTimer(SyncIntervalMs);
-   Print("MaxTradingBridge v2.22 initialized. Bridge URL: ", BridgeUrl);
+   Print("MaxTradingBridge v2.23 initialized. Bridge URL: ", BridgeUrl);
    return(INIT_SUCCEEDED);
 }
 
@@ -821,10 +874,11 @@ void OnTimer() {
    int code = WebRequest("POST", BridgeUrl, headers, WebTimeoutMs, postData, result, resultHeaders);
    int err = GetLastError();
    if(code == 200) {
+      CommitSyncDelivered();
       g_lastPythonHeartbeat = TimeGMT();
       if(!g_connected) {
          Print("MaxTradingBridge: CONNECTED to robot (", BridgeUrl, ")");
-         Comment("MaxTradingBridge v2.22 | CONNECTED to robot | ", ArraySize(g_logical), " symbols");
+         Comment("MaxTradingBridge v2.23 | CONNECTED to robot | ", ArraySize(g_logical), " symbols");
       }
       g_connected = true;
       string respStr = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
@@ -834,7 +888,7 @@ void OnTimer() {
       if(g_connected || code != g_lastSyncCode || TimeGMT() - g_lastErrorPrint >= 10) {
          string hint = SyncErrorHint(code, err);
          Print("MaxTradingBridge: sync GAGAL (http=", code, ", err=", err, "). ", hint);
-         Comment("MaxTradingBridge v2.22 | NOT CONNECTED (http=", code, ", err=", err, ")\n", hint);
+         Comment("MaxTradingBridge v2.23 | NOT CONNECTED (http=", code, ", err=", err, ")\n", hint);
          g_lastErrorPrint = TimeGMT();
       }
       g_connected = false;
