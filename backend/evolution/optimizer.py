@@ -222,7 +222,12 @@ class PurgedWalkForwardOptimizer:
         ml_summary["eligible_samples"] = len(mx)
         report("validating_ml")
         _, _, (ox, oy) = self.backtester.run(
-            validation_bars, champion_config, specs=sym_specs, ml_labeler=None, collect_meta_samples=True
+            validation_bars,
+            champion_config,
+            specs=sym_specs,
+            dl_net=dl_net if dl_net.trained else None,
+            ml_labeler=None,
+            collect_meta_samples=True,
         )
         ml_labeler, ml_decision = _pick_ml(
             champion_ml, new_ml, ox, oy, min_oos_gain=champion_config.evolution.ml_min_oos_gain

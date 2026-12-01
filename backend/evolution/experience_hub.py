@@ -177,5 +177,5 @@ class UnifiedExperienceHub:
             return np.empty((0, feature_count)), np.empty(0, dtype=np.int64), np.empty(0)
         samples.sort(key=lambda sample: sample[0])
         timestamps, vectors, labels, source_weights = zip(*samples)
-        decay = compute_timestamp_recency_weights(timestamps, half_life_days=half_life_days, min_weight=0.0)
+        decay = compute_timestamp_recency_weights(timestamps, half_life_days=half_life_days, min_weight=0.20)
         return np.stack(vectors), np.asarray(labels, dtype=np.int64), np.asarray(source_weights) * decay

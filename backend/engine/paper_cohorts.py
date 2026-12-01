@@ -63,20 +63,21 @@ def account_context(orch,name):
     return AccountState(balance=balance,equity=balance+floating,day_start_equity=orch.paper_books["full"].day_start),positions
 
 
-def authorize(orch,name,signal,spec,spread_pts,context=None):
+def authorize(orch,name,signal,spec,spread_pts,context=None,*,ml_probability=.5,bandit_weight=.25):
     ledger=orch.paper_books["full"]
     account,positions=account_context(orch,name)
     today=datetime.now(timezone.utc).date().isoformat()
     if ledger.day!=today:
         ledger.day,ledger.day_start=today,account.equity
         account.day_start_equity=account.equity
-    risk=PortfolioRiskManager(orch.config.risk.model_copy(update={"half_kelly_enabled":False}))
+    risk=PortfolioRiskManager(orch.config.risk)
     risk.killed,risk.paused=orch.risk.killed,orch.risk.paused
     risk.consecutive_losses,risk.cooldown_until_ts=ledger.losses,ledger.cooldown
-    decision=risk.evaluate_entry(signal,account,positions,spec,spread_pts,.5,.25,utc_now_ms()//1000,
+    decision=risk.evaluate_entry(signal,account,positions,spec,spread_pts,ml_probability,bandit_weight,utc_now_ms()//1000,
         commission_per_lot=orch.paper_costs(signal.symbol)["commission_per_lot"])
     loss=(abs(signal.entry_price-decision.adjusted_sl)/spec.tick_size*spec.tick_value+orch.paper_costs(signal.symbol)["commission_per_lot"])*decision.volume
-    if decision.approved and loss>account.equity*decision.risk_pct_used/100+1e-8:
+    max_budget_pct = max(decision.risk_pct_used, orch.config.risk.max_risk_pct) if decision.volume <= spec.volume_min + 1e-9 else decision.risk_pct_used
+    if decision.approved and loss>account.equity*max_budget_pct/100+1e-8:
         decision.approved,decision.reason_code=False,"ACTUAL_RISK_BUDGET"
     if decision.approved and context is not None:
         block=orch._entry_filter(context,strategy_id=signal.strategy_id,regime=signal.regime.value)
@@ -127,19 +128,20 @@ async def scan_cohorts(orch,symbol,*,signals,bars,assess,spec,dl,spread_pts,htf,
     context=dict(htf_m15=alignment(sign,htf[0]),htf_h1=alignment(sign,htf[1]),session=session_of(bars[-1].timestamp,orch.server_offset_sec),
         ichi_m15=int(sign*ichi),diagnostic_id=frame["id"])
     dl_align=dl.prob_up if signal.side==Side.BUY else dl.prob_down
+    bandit_weight=entry["weight"]
     if orch.supervisor.active:
         ledger.reviewing.add(symbol)
         await orch.signal_stage(frame,"LLM","PENDING","Final veto review")
-        task=asyncio.create_task(review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,context,entry["features"].tolist(),bars,dl,frame))
+        task=asyncio.create_task(review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,context,entry["features"].tolist(),bars,dl,frame,bandit_weight=bandit_weight))
         orch._cohort_tasks.add(task)
         task.add_done_callback(orch._cohort_tasks.discard)
     else:
         await orch.signal_stage(frame,"LLM","DISABLED","Full Entry without LLM veto")
-        await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,entry["features"].tolist(),frame=frame)
+        await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,entry["features"].tolist(),frame=frame,bandit_weight=bandit_weight)
     await orch._save_paper()
 
 
-async def fill_cohort(orch,name,signal,assess,spec,probability,dl_align,context,features,multiplier=1.,veto="",frame=None):
+async def fill_cohort(orch,name,signal,assess,spec,probability,dl_align,context,features,multiplier=1.,veto="",frame=None,*,bandit_weight=.25):
     if any(signal.symbol in b.positions for b in orch.paper_books.values()):return False
     tick=orch.ticks.get(signal.symbol)
     if tick is None or abs(utc_now_ms()-tick.timestamp_ms)>15000:
@@ -155,7 +157,7 @@ async def fill_cohort(orch,name,signal,assess,spec,probability,dl_align,context,
     slip=orch.paper_costs(signal.symbol)["slippage_points"]*spec.point
     entry=round(tick.ask+slip if signal.side==Side.BUY else tick.bid-slip,spec.digits)
     signal=signal.model_copy(update={"entry_price":entry})
-    decision=authorize(orch,name,signal,spec,tick.spread_points,context)
+    decision=authorize(orch,name,signal,spec,tick.spread_points,context,ml_probability=probability,bandit_weight=bandit_weight)
     if not decision.approved:
         await explain(orch,name,signal.symbol,decision.reason_code,decision.detail)
         if frame:await orch.signal_stage(frame,"RISK","REJECT",f"{decision.reason_code}: {decision.detail}")
@@ -172,12 +174,12 @@ async def fill_cohort(orch,name,signal,assess,spec,probability,dl_align,context,
     return True
 
 
-async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,context,features,bars,dl,frame):
+async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,context,features,bars,dl,frame,*,bandit_weight=.25):
     ledger=orch.paper_books["full"]
     generation=orch.paper_generation
     try:
         account,positions=account_context(orch,"veto")
-        risk=authorize(orch,"veto",signal,spec,spread_pts,context)
+        risk=authorize(orch,"veto",signal,spec,spread_pts,context,ml_probability=probability,bandit_weight=bandit_weight)
         if not risk.approved:
             await orch.signal_stage(frame,"RISK","REJECT",risk.detail)
             return
@@ -185,7 +187,7 @@ async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,
         if orch.supervisor.uses_per_trade_review(signal.strategy_id):
             ctx=build_context(signal=signal,spec=spec,volume=risk.volume,sl=risk.adjusted_sl,tp=risk.adjusted_tp,
                 spread_points=spread_pts,bars=bars,ind=assess.indicators,dl_up=dl.prob_up,dl_down=dl.prob_down,
-                ml_prob=probability,bandit_weight=.25,open_positions=positions,recent_trades=[],daily_dd_pct=account.daily_dd_pct,
+                ml_prob=probability,bandit_weight=bandit_weight,open_positions=positions,recent_trades=[],daily_dd_pct=account.daily_dd_pct,
                 max_daily_dd_pct=orch.config.risk.max_daily_drawdown_pct,consecutive_losses=ledger.losses,hour_utc=datetime.now(timezone.utc).hour)
             verdict=await orch.supervisor.review(ctx)
         else:
@@ -194,7 +196,7 @@ async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,
         if generation!=orch.paper_generation:return
         if verdict.error or not verdict.allows_entry:
             await orch.signal_stage(frame,"LLM","ERROR" if verdict.error else "REJECT",f"LLM unavailable: {verdict.error}" if verdict.error else f"LLM vetoed; virtual Full Entry only. {getattr(verdict, 'reason', '')}")
-            await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,features,veto="NONE" if verdict.error else "REJECT",frame=frame)
+            await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,features,veto="NONE" if verdict.error else "REJECT",frame=frame,bandit_weight=bandit_weight)
             return
         tick=orch.ticks.get(signal.symbol)
         px=tick.ask if tick and signal.side==Side.BUY else tick.bid if tick else signal.entry_price
@@ -203,12 +205,12 @@ async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,
             return
         await orch.signal_stage(frame,"LLM","PASS","APPROVE" if verdict.size_multiplier>=1 else "REDUCE")
         await fill_cohort(orch,"veto",signal,assess,spec,probability,dl_align,context,features,
-            min(1.,max(0.,verdict.size_multiplier)),veto="APPROVE" if verdict.size_multiplier>=1 else "REDUCE",frame=frame)
+            min(1.,max(0.,verdict.size_multiplier)),veto="APPROVE" if verdict.size_multiplier>=1 else "REDUCE",frame=frame,bandit_weight=bandit_weight)
     except Exception:
         logging.getLogger(__name__).exception("Paper final LLM veto failed")
         if generation==orch.paper_generation:
             await orch.signal_stage(frame,"LLM","ERROR","LLM review failed; virtual Full Entry only")
-            await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,features,frame=frame)
+            await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,features,frame=frame,bandit_weight=bandit_weight)
     finally:
         ledger.reviewing.discard(signal.symbol)
         await orch._save_paper()

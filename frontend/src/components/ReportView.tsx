@@ -199,7 +199,7 @@ const BreakdownTable: React.FC<{
 );
 
 export const ReportView: React.FC<Props> = ({ onToast }) => {
-  const [book, setBook] = useState<string>('RAW');
+  const [book, setBook] = useState<string>('FULL');
   const [days, setDays] = useState<number>(0);
   const [report, setReport] = useState<ReportPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(false);

@@ -95,6 +95,7 @@ class ShadowPosition:
     initial_volume: float = 0.0
     already_partial: bool = False
     diagnostic_id: str = ""
+    last_rl_action: str = "HOLD"
 
 
 PAPER_VERSION = PAPER_BOOKS["full"]
@@ -524,8 +525,12 @@ class TradingOrchestrator:
                 receipt=f"BROKER:{tr.trade_id}"
                 if receipt not in self.online_rl_ids:
                     self.bandit.update(tr.symbol,tr.regime,tr.strategy_id,tr.pnl_r)
-                    self.rl_exit.update_from_closed_trade(tr.mfe_r,tr.pnl_r,max(1,(tr.close_time-tr.open_time)//60),
-                        tr.regime,tr.dl_confidence>=.5,RLExitAction.MOVE_BE if "MOVE_BE" in tr.rl_exit_trace else RLExitAction.HOLD)
+                    last_action = self._last_rl_action_from_trace(tr.rl_exit_trace)
+                    dl_ok = True if not self.dl_net.trained else (tr.dl_confidence >= 0.5)
+                    self.rl_exit.update_from_closed_trade(
+                        tr.mfe_r, tr.pnl_r, max(1, (tr.close_time - tr.open_time) // 60),
+                        tr.regime, dl_ok, last_action,
+                    )
                     self.online_rl_ids.add(receipt)
                     await self._save_online_learning()
             await self._log_decision(
@@ -1030,22 +1035,25 @@ class TradingOrchestrator:
             if previous["id"]==frame["id"]:
                 self.signal_diagnostics.remove(previous)
         self.signal_diagnostics.appendleft(frame)
-        await self.signal_stage(frame,"RAW","READY" if signal else "NO_SETUP",f"{len(entry.get('candidates',[]))} quantitative candidates")
+        await self.signal_stage(frame,"RAW","READY" if signal else "NO_SETUP",f"{len(entry.get('candidates',[]))} quantitative candidates",persist=False)
         if signal:
-            await self.signal_stage(frame,"RL1","SELECTED",f"{signal.strategy_id}; weight {entry['weight']:.4f}")
+            await self.signal_stage(frame,"RL1","SELECTED",f"{signal.strategy_id}; weight {entry['weight']:.4f}",persist=False)
             dl=entry["dl"]
             await self.signal_stage(frame,"DL","INFO" if self.dl_net.trained else "WARMUP",
-                f"Down {dl.prob_down:.1%}; Flat {dl.prob_flat:.1%}; Up {dl.prob_up:.1%}; used as ML features")
+                f"Down {dl.prob_down:.1%}; Flat {dl.prob_flat:.1%}; Up {dl.prob_up:.1%}; used as ML features",persist=False)
+        await self.db.set_kv("signal_diagnostics_v1",list(self.signal_diagnostics),utc_now_ms())
         return frame
 
-    async def signal_stage(self,frame,stage,status,detail):
+    async def signal_stage(self,frame,stage,status,detail,*,persist=True):
         previous=frame["stages"].get(stage,{})
+        unchanged = previous.get("status")==status and previous.get("detail")==detail
         frame["stages"][stage]={"status":status,"detail":detail,"updated_at_ms":utc_now_ms()}
         if stage in {"LLM","ML","DL"} and status in {"PASS","REJECT","ERROR","DISABLED","BYPASS","WARMUP"} and previous.get("status")!=status:
             await self._log_decision(DecisionEvent(symbol=frame["symbol"],category="BLOCK" if status in {"REJECT","ERROR"} else "AI",
                 tag=f"{stage} {status}",strategy_id=frame.get("strategy",""),side=frame.get("side",""),message=detail,
                 metadata={"component":stage,"reason":status,"source":frame["source"],"diagnostic_id":frame["id"]}))
-        await self.db.set_kv("signal_diagnostics_v1",list(self.signal_diagnostics),utc_now_ms())
+        if persist and not (stage=="RL2" and unchanged):
+            await self.db.set_kv("signal_diagnostics_v1",list(self.signal_diagnostics),utc_now_ms())
 
     async def signal_stage_by_id(self,identifier,stage,status,detail):
         frame=next((row for row in self.signal_diagnostics if row["id"]==identifier),None)
@@ -1247,32 +1255,36 @@ class TradingOrchestrator:
                 p.last_rl_minute = now_sec // 60
                 changed = True
                 at_be = p.sl >= p.entry_price if p.side == Side.BUY else p.sl <= p.entry_price
-                chosen = self.rl_exit.select_action(cur_r,max(0,(now_sec-p.open_time)//60),p.regime,
-                    p.dl_conf >= .5,at_be,p.already_partial)
+                bars_held = max(0, (now_sec - p.open_time) // 60)
+                dl_aligned = self._is_dl_aligned(p.symbol, p.side, p.dl_conf)
+                chosen = self.rl_exit.select_action(cur_r, bars_held, p.regime, dl_aligned, at_be, p.already_partial)
                 if p.diagnostic_id:
-                    await self.signal_stage_by_id(p.diagnostic_id,"RL2","ACTIVE",chosen.value)
+                    await self.signal_stage_by_id(p.diagnostic_id, "RL2", "ACTIVE", chosen.value)
                 direction = 1 if p.side == Side.BUY else -1
-                if chosen == RLExitAction.EXIT_NOW:
-                    action,close_reason = "CLOSE","RL_EXIT"
+                if chosen == RLExitAction.EXIT_NOW and cur_r < -0.25 and bars_held >= 9:
+                    action, close_reason = "CLOSE", "RL_EXIT"
+                    p.last_rl_action = RLExitAction.EXIT_NOW.value
                 elif chosen == RLExitAction.PARTIAL_50 and not p.already_partial and spec:
                     import math
-                    part = round(math.floor((p.volume/2)/spec.volume_step)*spec.volume_step,8)
-                    if part >= spec.volume_min and p.volume-part >= spec.volume_min:
+                    part = round(math.floor((p.volume / 2) / spec.volume_step) * spec.volume_step, 8)
+                    if part >= spec.volume_min and p.volume - part >= spec.volume_min:
                         saved_volume = p.volume
                         p.volume = part
-                        gross = self._paper_money(p,self._paper_exit_px(p,px))
-                        fee = self.paper_costs(p.symbol)["commission_per_lot"]*part
-                        net = round(gross-fee,2)
+                        gross = self._paper_money(p, self._paper_exit_px(p, px))
+                        fee = self.paper_costs(p.symbol)["commission_per_lot"] * part
+                        net = round(gross - fee, 2)
                         p.partial_realized += net
                         p.partial_commission += fee
-                        p.volume = round(saved_volume-part,8)
+                        p.volume = round(saved_volume - part, 8)
                         p.already_partial = True
-                        book.equity = round(book.equity+net,2)
-                elif chosen in (RLExitAction.MOVE_BE,RLExitAction.TIGHT_TRAIL):
-                    desired = (p.entry_price+direction*(comm_px+spread_px) if chosen == RLExitAction.MOVE_BE
-                               else px-direction*.55*p.risk_dist)
-                    if (desired-p.sl)*direction > 0 and (px-desired)*direction > (spec.stops_level*spec.point if spec else 0):
-                        action,new_sl = "MOVE_SL",desired
+                        p.last_rl_action = RLExitAction.PARTIAL_50.value
+                        book.equity = round(book.equity + net, 2)
+                elif chosen in (RLExitAction.MOVE_BE, RLExitAction.TIGHT_TRAIL):
+                    desired = (p.entry_price + direction * (comm_px + spread_px) if chosen == RLExitAction.MOVE_BE
+                               else px - direction * .55 * p.risk_dist)
+                    if (desired - p.sl) * direction > 0 and (px - desired) * direction > (spec.stops_level * spec.point if spec else 0):
+                        action, new_sl = "MOVE_SL", desired
+                        p.last_rl_action = chosen.value
             if self.risk.killed:
                 action,close_reason = "CLOSE","KILL_SWITCH"
             if action == "MOVE_SL":
@@ -1348,6 +1360,23 @@ class TradingOrchestrator:
         if changed:
             await self._save_paper()
 
+    def _is_dl_aligned(self, symbol: str, side: Side, fallback_conf: float) -> bool:
+        """Neutral/untrained DL never claims opposition; trained DL compares directional probs."""
+        if not self.dl_net.trained:
+            return True
+        dl = self.dl_preds.get(symbol)
+        if dl is not None and dl.trained:
+            return (dl.prob_up >= dl.prob_down) if side == Side.BUY else (dl.prob_down >= dl.prob_up)
+        return fallback_conf >= 0.5
+
+    @staticmethod
+    def _last_rl_action_from_trace(trace: str) -> RLExitAction:
+        valid = {a.value: a for a in RLExitAction}
+        for token in reversed([part.strip() for part in (trace or "").split("->")]):
+            if token in valid and token != RLExitAction.HOLD.value:
+                return valid[token]
+        return RLExitAction.HOLD
+
     async def _learn_from_unvetoed(self, p: ShadowPosition, r: float, pnl: float, now_sec: int) -> None:
         """Online learning from a closed "No Veto" trade. The labels are market results only;
         the supervisor's verdict is never a training target (it is only counted for the scoreboard)."""
@@ -1357,8 +1386,16 @@ class TradingOrchestrator:
         if receipt not in self.online_rl_ids:
             self.bandit.update(p.symbol,p.regime,p.strategy_id,r)
             moved_to_be=(p.sl>=p.entry_price) if p.side==Side.BUY else (0<p.sl<=p.entry_price)
-            self.rl_exit.update_from_closed_trade(p.mfe_r,r,max(1,(now_sec-p.open_time)//60),p.regime,
-                p.dl_conf>=.5,RLExitAction.MOVE_BE if moved_to_be else RLExitAction.HOLD)
+            try:
+                last_action = RLExitAction(p.last_rl_action)
+            except ValueError:
+                last_action = RLExitAction.HOLD
+            if last_action == RLExitAction.HOLD and moved_to_be:
+                last_action = RLExitAction.MOVE_BE
+            self.rl_exit.update_from_closed_trade(
+                p.mfe_r, r, max(1, (now_sec - p.open_time) // 60), p.regime,
+                self._is_dl_aligned(p.symbol, p.side, p.dl_conf), last_action,
+            )
             self.online_rl_ids.add(receipt)
             await self._save_online_learning()
         if p.session:
@@ -1397,6 +1434,12 @@ class TradingOrchestrator:
             or (self.dl_net.trained and self.ml_labeler.trained)
         ):
             return
+        # Avoid spamming rejected challengers on every restart if one was recently evaluated.
+        if self.gate.challenger_history:
+            latest_ms = max(c.created_at_ms for c in self.gate.challenger_history)
+            cooldown_ms = min(60, max(5, int(self.config.evolution.schedule_interval_minutes))) * 60 * 1000
+            if (utc_now_ms() - latest_ms) < cooldown_ms:
+                return
         last_bf = getattr(self, "_last_backfill_ts", 0.0)
         if last_bf > 0.0:
             # Wait 2.5s after the last history_bars chunk so multi-symbol chunked backfill completes first.
@@ -1641,8 +1684,7 @@ class TradingOrchestrator:
                         )
                     continue
 
-            dl = self.dl_preds.get(pos.symbol, DLPrediction())
-            dl_aligned = (dl.prob_up >= dl.prob_down) if meta.side == Side.BUY else (dl.prob_down >= dl.prob_up)
+            dl_aligned = self._is_dl_aligned(pos.symbol, meta.side, meta.dl_confidence)
 
             action = self.rl_exit.select_action(
                 unrealized_r=cur_r,
@@ -2037,7 +2079,12 @@ class TradingOrchestrator:
             self.training_phase = "replaying"
             self._set_training_progress({"stage": "replaying", "bars": sum(map(len, bars_map.values()))})
             _, replay_trades, (replay_x, _) = await self._training_compute(
-                self.optimizer.backtester.run, bars_map, config, specs=self.specs.copy(), collect_meta_samples=True,
+                self.optimizer.backtester.run,
+                bars_map,
+                config,
+                specs=self.specs.copy(),
+                dl_net=champion_dl if champion_dl.trained else None,
+                collect_meta_samples=True,
             )
             # Bars use broker server time. The hub and live deal labels use UTC seconds.
             for trade in replay_trades:
