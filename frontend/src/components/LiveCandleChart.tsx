@@ -499,6 +499,8 @@ export const LiveCandleChart: React.FC<Props> = ({ symbolData, position }) => {
   }, [symbolData, position, chartWidth, showEma, showIchimoku, showZones, showOrders, hoverIdx, hoverY, displayBars.length]);
 
   const activeBar = hoverIdx !== null && displayBars[hoverIdx] ? displayBars[hoverIdx] : displayBars[displayBars.length - 1];
+  const barTf = activeBar?.timeframe || displayBars[0]?.timeframe || 'M1';
+  const ichiTf = barTf === 'M15' ? 'H1' : 'M15';
   const digs = symbolData?.digits ?? 2;
   const ichiM15 = symbolData?.ichi_m15 ?? 0;
 
@@ -506,7 +508,7 @@ export const LiveCandleChart: React.FC<Props> = ({ symbolData, position }) => {
     <div className="flex flex-col">
       <div className="px-3 py-2 border-b border-[#1F2D45] flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 mono">
-          <span className="px-2 py-0.5 rounded cockpit-sub font-bold">M1 LIVE</span>
+          <span className="px-2 py-0.5 rounded cockpit-sub font-bold">{barTf} LIVE</span>
           <span className="font-bold text-sm text-[#10B981]">
             {symbolData?.bid ? symbolData.bid.toFixed(digs) : '---'}
           </span>
@@ -560,9 +562,9 @@ export const LiveCandleChart: React.FC<Props> = ({ symbolData, position }) => {
                     ? 'bg-[#EF4444]/15 text-[#EF4444] border-[#EF4444]/40'
                     : 'bg-[#0E1522]/90 text-[#8A9BB5] border-[#1F2D45]'
               }`}
-              title="M15 Ichimoku 5-point checklist score (-5 to +5)"
+              title={`${ichiTf} Ichimoku 5-point checklist score (-5 to +5)`}
             >
-              ICHI M15 {ichiM15 > 0 ? `+${ichiM15}` : ichiM15}
+              ICHI {ichiTf} {ichiM15 > 0 ? `+${ichiM15}` : ichiM15}
             </span>
           </div>
         )}
