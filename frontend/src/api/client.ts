@@ -110,6 +110,7 @@ export const api = {
   killSwitch: (mode: 'SOFT_PAUSE' | 'FLATTEN_KILL', confirm_code = '') =>
     req<any>('/api/control/kill', { method: 'POST', body: JSON.stringify({ mode, confirm_code }) }),
   closePosition: (ticket: number) => req<any>(`/api/control/close/${ticket}`, { method: 'POST' }),
+  putPaperCapital: (start_equity: number) => req<any>('/api/setup/paper', { method: 'PUT', body: JSON.stringify({ start_equity }) }),
   getSetup: () => req<any>('/api/setup'),
   getPaperCompare: () => req<any>('/api/paper/compare'),
   resetPaper: (reset_learners = true) =>

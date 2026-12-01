@@ -89,6 +89,10 @@ class FilterSetupRequest(BaseModel):
     news_buffer_minutes: int | None = Field(default=None, ge=0, le=240)
 
 
+class PaperCapitalRequest(BaseModel):
+    start_equity: float = Field(gt=0, le=1_000_000_000, allow_inf_nan=False)
+
+
 class CostSetupRequest(BaseModel):
     # null = automatic (learned from closed MT5 trades, symbol default until then)
     commission_per_lot: float | None = Field(default=None, ge=0.0, le=200.0)
@@ -181,7 +185,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
     @api.get("/setup")
     async def get_setup() -> dict[str, Any]:
         return {"llm": llm_view(), "supervisor": supervisor_view(), "mt5": mt5_view(), "safety": safety_view(), "costs": costs_view(),
-                "filters": orch.filters_view()}
+                "filters": orch.filters_view(), "paper": {"start_equity": orch.config.paper.start_equity}}
 
     @api.put("/setup/filters")
     async def put_filters(req: FilterSetupRequest) -> dict[str, Any]:
@@ -198,6 +202,21 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
                 sh.news_buffer_minutes = news_buffer
             save_local_config("shields", sh.model_dump())
         return orch.filters_view()
+
+    @api.put("/setup/paper")
+    async def put_paper_capital(req: PaperCapitalRequest) -> dict[str, Any]:
+        if any(book.positions or book.reviewing for book in orch.paper_books.values()):
+            raise HTTPException(status_code=409, detail="Close paper positions and wait for pending reviews before changing capital")
+        delta = req.start_equity-orch.config.paper.start_equity
+        if any(book.equity+delta<=0 for book in orch.paper_books.values()):
+            raise HTTPException(status_code=400, detail="Capital is below accumulated paper losses; choose a larger capital or reset paper books first")
+        orch.config.paper = orch.config.paper.model_copy(update={"start_equity":req.start_equity})
+        for book in orch.paper_books.values():
+            book.equity=round(book.equity+delta,2)
+            book.day_start=round(book.day_start+delta,2)
+        save_local_config("paper",orch.config.paper.model_dump())
+        await orch._save_paper()
+        return {"start_equity":orch.config.paper.start_equity}
 
     @api.put("/setup/costs")
     async def put_costs(req: CostSetupRequest) -> dict[str, Any]:

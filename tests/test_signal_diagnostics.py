@@ -82,3 +82,22 @@ async def test_entry_filter_rejection_is_visible_in_diagnostics(tmp_path,monkeyp
         stage=orch.signal_diagnostics[0]["stages"]["RISK"]
         assert stage["status"]=="REJECT" and "HTF_AGAINST" in stage["detail"]
     finally:await db.close()
+
+@pytest.mark.asyncio
+async def test_diagnostic_history_api_respects_selected_gold_market(tmp_path):
+    orch,db=setup(tmp_path)
+    orch.env.control_api_token='c'*32
+    orch.config.instruments.entry_symbols=['XAUUSD']
+    history=[{'id':'gold','symbol':'XAUUSD'},{'id':'forex','symbol':'EURUSD'}]
+    orch.signal_diagnostics.extend(history)
+    await db.connect()
+    try:
+        await db.set_kv('signal_diagnostics_v1',history,utc_now_ms())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(orch)),base_url='http://test',headers={'X-Control-Token':'c'*32}) as client:
+            assert [r['symbol'] for r in (await client.get('/api/signal-diagnostics')).json()['frames']]==['XAUUSD']
+        restored,_=setup(tmp_path)
+        restored.config.instruments.entry_symbols=['XAUUSD']
+        restored.db=db
+        await restored.initialize_from_storage()
+        assert [r['symbol'] for r in restored.signal_diagnostics]==['XAUUSD']
+    finally:await db.close()

@@ -470,9 +470,9 @@ export default function App() {
             </>
           )}
 
-          {tab === 'brain' && <div className="space-y-3"><SignalDiagnostics symbols={symbols} /><PaperCompare /><BrainView symbols={symbols} /></div>}
+          {tab === 'brain' && <div className="space-y-3"><BrainView symbols={symbols} /><SignalDiagnostics symbols={symbols} /></div>}
           {tab === 'evolution' && <EvolutionView onToast={showToast} />}
-          {tab === 'research' && <ResearchView onToast={showToast} />}
+          {tab === 'research' && <ResearchView symbols={symbols} onToast={showToast} />}
           {tab === 'report' && (
             <div className="space-y-3">
               <ReportView onToast={showToast} />

@@ -12,6 +12,7 @@ app:
   port: 8765
 
 instruments:
+  entry_symbols: ["XAUUSD"]
   symbols:
     - "XAUUSD"
     - "EURUSD"

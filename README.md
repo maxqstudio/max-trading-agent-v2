@@ -75,7 +75,7 @@ See [mql5/README_MT5_SETUP.md](mql5/README_MT5_SETUP.md) for detailed MT5 config
 
 ## Training Ground and Evolution
 
-Paper has two exclusive modes: **Full Entry** and **Full Entry + LLM Veto**. One setup opens one visible position. LLM approval routes to the veto mode; rejection or unavailability routes only to the virtual Full Entry comparator. This is a breakdown by selected mode, not a parallel ablation experiment. Both modes share paper capital and hard risk limits. Broker execution continues to honor the final LLM veto; virtual fallback never authorizes an MT5 order.
+Paper has two exclusive modes: **Full Entry** and **Full Entry + LLM**. One setup opens one visible position. LLM approval routes to the veto mode; rejection or unavailability routes only to the virtual Full Entry comparator. This is a breakdown by selected mode, not a parallel ablation experiment. Both modes share paper capital and hard risk limits. Broker execution continues to honor the final LLM veto; virtual fallback never authorizes an MT5 order.
 
 The original decision pipeline is restored: quantitative RAW candidates -> RL1 strategy selection -> ML meta-labeler using the DL prediction as input -> Risk Guard -> final configured LLM veto -> Entry -> RL2 exit management. DL is not a separate directional veto. ML remains calibrated HistGradientBoosting; no new models or strategies are added. Hit & Run remains removed.
 
@@ -88,3 +88,5 @@ RL1 and RL2 update online from the single selected closed paper outcome, using n
 Training Ground displays worker progress, DL epoch/batch, ML training, parameter trials, OOS/Monte Carlo phases, elapsed time and terminal status. Training continues after page navigation and runs outside the tick loop.
 
 Run Training Ground or Evolution to stage eligible candidates. OOS and Monte Carlo precede Shadow Arena; operator approval is still required for promotion. Simulator runs use separate data paths. Bar history and verified broker history are preserved when the owner requests an experimental data reset; paper/shadow history, training experiences and model/learning state are cleared only by that explicit operation.
+
+Without a trained ML champion, deterministic setups can open after the existing risk controls and configured final LLM review. ML is explicitly bypassed during warmup; DL predictions are hidden until trained. Closed outcomes retain entry features for scheduled training, and DL learns from stored bars. Subsequent candidates retain the Champion Gate. New entries and training default to XAUUSD; other stored market history remains available. Paper starting capital can be changed in Setup when no paper positions or reviews are active; accumulated P&L is retained.

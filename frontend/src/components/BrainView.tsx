@@ -152,19 +152,19 @@ export const BrainView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
           <div className="grid grid-cols-4 gap-2 mono text-xs text-center">
             <div className="p-2.5 rounded cockpit-sub">
               <div className="font-sans text-[#8A9BB5]">P(Down)</div>
-              <div className="text-sm font-bold text-[#EF4444] mt-0.5">{Math.round((data?.dl_prediction?.prob_down ?? 0.33) * 100)}%</div>
+              <div className="text-sm font-bold text-[#EF4444] mt-0.5">{data?.dl_trained ? `${Math.round((data?.dl_prediction?.prob_down ?? 0.33) * 100)}%` : '—'}</div>
             </div>
             <div className="p-2.5 rounded cockpit-sub">
               <div className="font-sans text-[#8A9BB5]">P(Flat)</div>
-              <div className="text-sm font-bold mt-0.5">{Math.round((data?.dl_prediction?.prob_flat ?? 0.34) * 100)}%</div>
+              <div className="text-sm font-bold mt-0.5">{data?.dl_trained ? `${Math.round((data?.dl_prediction?.prob_flat ?? 0.34) * 100)}%` : '—'}</div>
             </div>
             <div className="p-2.5 rounded cockpit-sub">
               <div className="font-sans text-[#8A9BB5]">P(Up)</div>
-              <div className="text-sm font-bold text-[#10B981] mt-0.5">{Math.round((data?.dl_prediction?.prob_up ?? 0.33) * 100)}%</div>
+              <div className="text-sm font-bold text-[#10B981] mt-0.5">{data?.dl_trained ? `${Math.round((data?.dl_prediction?.prob_up ?? 0.33) * 100)}%` : '—'}</div>
             </div>
             <div className="p-2.5 rounded cockpit-sub">
               <div className="font-sans text-[#8A9BB5]">Vol Exp</div>
-              <div className="text-sm font-bold text-[#06B6D4] mt-0.5">{Math.round((data?.dl_prediction?.vol_expansion ?? 0.5) * 100)}%</div>
+              <div className="text-sm font-bold text-[#06B6D4] mt-0.5">{data?.dl_trained ? `${Math.round((data?.dl_prediction?.vol_expansion ?? 0.5) * 100)}%` : '—'}</div>
             </div>
           </div>
           <div className="p-3 rounded cockpit-sub text-xs text-[#8A9BB5] leading-relaxed">

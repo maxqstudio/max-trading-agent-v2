@@ -46,7 +46,7 @@ export const ForensicsView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
               <option value="SIMULATOR">Simulator</option>
               <option value="LEGACY">Legacy (source unrecorded)</option>
               <option value="FULL">Full Entry</option>
-              <option value="VETO">Full Entry + LLM Veto</option>
+              <option value="VETO">Full Entry + LLM</option>
               <option value="SHADOW">Challenger (AI Veto)</option>
               <option value="SHADOW_RAW">Challenger (Raw)</option>
             </select>

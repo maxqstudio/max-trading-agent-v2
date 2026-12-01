@@ -108,7 +108,9 @@ def create_app(orchestrator: TradingOrchestrator) -> FastAPI:
 
     @api.get("/signal-diagnostics")
     async def get_signal_diagnostics() -> dict[str, Any]:
-        return {"frames":list(orchestrator.signal_diagnostics),"limit":200,
+        selected=orchestrator.config.instruments.entry_symbols
+        frames=[row for row in orchestrator.signal_diagnostics if selected is None or row["symbol"] in selected]
+        return {"frames":frames,"limit":200,
             "pipeline":"RAW -> RL1 -> ML (DL inputs) -> Risk -> final LLM veto -> Entry -> RL2",
             "training":"DL bars; ML weighted BACKTEST/PAPER/SHADOW/LIVE; RL online closed outcomes"}
 

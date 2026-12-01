@@ -14,6 +14,7 @@ import { api } from '../api/client';
 import { human } from '../labels';
 
 interface Props {
+  symbols: string[];
   onToast: (msg: string) => void;
 }
 
@@ -157,6 +158,7 @@ interface ResearchStatus {
   dl_champion: { trained: boolean; val_acc: number };
   ml_champion: { trained: boolean; samples: number; brier_score: number; oos_accuracy: number };
   last_audit: AuditPayload | null;
+  audit_scope_message?: string | null;
 }
 
 const fmt = (v: number | null | undefined, d = 4) =>
@@ -165,7 +167,7 @@ const fmt = (v: number | null | undefined, d = 4) =>
 const fmtPct = (v: number | null | undefined, d = 1) =>
   v == null || !Number.isFinite(v) ? '—' : `${(v * 100).toFixed(d)}%`;
 
-export const ResearchView: React.FC<Props> = ({ onToast }) => {
+export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
   const [status, setStatus] = useState<ResearchStatus | null>(null);
   const [windowBars, setWindowBars] = useState<number>(20160);
   const [dryRun, setDryRun] = useState<boolean>(false);
@@ -238,7 +240,7 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
   };
 
   const copyMarkdown = async () => {
-    const md = status?.last_audit?.markdown_report;
+    const md = audit?.markdown_report;
     if (!md) return;
     try {
       await navigator.clipboard.writeText(md);
@@ -248,8 +250,10 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
     }
   };
 
-  const audit = status?.last_audit ?? null;
-  const coverage = status?.coverage ?? [];
+  const oldAudit = status?.last_audit ?? null;
+  const scopeMismatch = Boolean(oldAudit && (!oldAudit.coverage.length || oldAudit.coverage.some(r => !symbols.includes(r.symbol))));
+  const audit = scopeMismatch ? null : oldAudit;
+  const coverage = (status?.coverage ?? []).filter(r => symbols.includes(r.symbol));
   const totalBars = coverage.reduce((acc, r) => acc + r.bars, 0);
   const running = busy || Boolean(status?.running);
   const training = status?.training;
@@ -454,7 +458,8 @@ export const ResearchView: React.FC<Props> = ({ onToast }) => {
       {!audit ? (
         <div className="cockpit-card rounded-lg p-8 text-center space-y-2">
           <FlaskConical className="w-8 h-8 text-[#06B6D4] mx-auto opacity-80" />
-          <div className="text-sm font-bold">No Training Ground Audit Yet</div>
+          <div className="text-sm font-bold">No audit for the selected market</div>
+          {(scopeMismatch || status?.audit_scope_message) && <p className="text-xs text-[#8A9BB5]">Previous audit used other symbols. Run a new audit for {symbols.join(', ')}.</p>}
           <p className="text-xs text-[#8A9BB5] max-w-lg mx-auto">
             Click <b>Run Training &amp; OOS Audit</b> above to train the 1D-CNN and Calibrated ML Meta-Labeler on your local
             broker M1 history and inspect calibration, feature importances, OOS backtest metrics, and overfitting warnings.

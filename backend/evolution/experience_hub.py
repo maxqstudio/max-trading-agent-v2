@@ -142,6 +142,7 @@ class UnifiedExperienceHub:
         train_cut: int,
         half_life_days: float = 5.0,
         limit: int = 4000,
+        symbols: set[str] | None = None,
         replay: tuple[Sequence[TradeRecord], np.ndarray] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return chronological features, labels, and weights for outcomes known by train_cut."""
@@ -154,6 +155,8 @@ class UnifiedExperienceHub:
                 sources=[source], with_features_only=True, train_cut=train_cut, limit=limit,
             )
             for row in rows:
+                if symbols is not None and row["symbol"] not in symbols:
+                    continue
                 try:
                     vector = np.asarray(json.loads(row["features_json"]), dtype=np.float64)
                 except (TypeError, ValueError):
@@ -165,7 +168,8 @@ class UnifiedExperienceHub:
             replay_samples = [
                 (trade.open_time, vector, int(trade.pnl_r > 0), self.weight_for("BACKTEST"))
                 for trade, vector in zip(trades, features, strict=True)
-                if trade.open_time <= trade.close_time <= train_cut
+                if (symbols is None or trade.symbol in symbols)
+                and trade.open_time <= trade.close_time <= train_cut
                 and vector.shape == (feature_count,) and np.isfinite(vector).all()
             ]
             samples.extend(sorted(replay_samples, key=lambda sample: sample[0])[-limit:])

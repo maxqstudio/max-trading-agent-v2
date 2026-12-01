@@ -14,6 +14,7 @@ from backend.storage.database import Database
 
 def test_unknown_symbol_from_ea_is_registered(tmp_path: Path) -> None:
     cfg = load_trading_config()
+    cfg.instruments.entry_symbols = None  # Exercise all-symbol discovery and bridge compatibility.
     cfg.app.database_path = str(tmp_path / "dyn.db")
     cfg.app.snapshots_dir = str(tmp_path / "snaps")
     cfg.app.kill_switch_path = str(tmp_path / "kill.json")
@@ -42,6 +43,7 @@ def test_unknown_symbol_from_ea_is_registered(tmp_path: Path) -> None:
 
 def test_zero_prices_for_missing_broker_symbol_are_ignored(tmp_path: Path) -> None:
     cfg = load_trading_config()
+    cfg.instruments.entry_symbols = None  # Exercise all-symbol discovery and bridge compatibility.
     cfg.app.database_path = str(tmp_path / "z.db")
     cfg.app.snapshots_dir = str(tmp_path / "snaps")
     cfg.app.kill_switch_path = str(tmp_path / "kill.json")
