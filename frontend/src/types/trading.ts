@@ -208,8 +208,19 @@ export interface PaperPosition {
 export interface PaperBook {
   equity: number;
   day_start_equity?: number;
+  llm_active?: boolean;
   positions: PaperPosition[];
-  books?: Record<string, { label: string; equity: number; positions: PaperPosition[] }>;
+  books?: Record<
+    string,
+    {
+      label: string;
+      equity: number;
+      floating?: number;
+      total_equity?: number;
+      day_start_equity?: number;
+      positions: PaperPosition[];
+    }
+  >;
 }
 
 export interface SupervisorLast {

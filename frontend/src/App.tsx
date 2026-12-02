@@ -98,12 +98,23 @@ export default function App() {
   const paperFloating = paperPositions.reduce((acc, p) => acc + p.profit, 0);
   const paperBalance = state?.paper?.equity ?? 10000;
   const paperDayStart = state?.paper?.day_start_equity ?? paperBalance;
-  const paperEq = paperBalance + paperFloating;
-  const paperDayPnl = paperEq - paperDayStart;
-  const paperDdPct = paperDayStart > 0 ? Math.max(0, ((paperDayStart - paperEq) / paperDayStart) * 100) : 0;
+  const paperNoLlmEq = paperBalance + paperFloating;
+  const paperNoLlmDayPnl = paperNoLlmEq - paperDayStart;
 
-  const eq = isPaperMode ? paperEq : (state?.account?.equity ?? 10000);
-  const dayPnl = isPaperMode ? paperDayPnl : (state?.account?.daily_pnl ?? 0);
+  const llmBook = state?.paper?.books?.veto;
+  const rejBook = state?.paper?.books?.full;
+  const llmActive = Boolean(state?.paper?.llm_active ?? state?.supervisor?.enabled);
+  const paperLlmEq = llmBook ? (llmBook.total_equity ?? (llmBook.equity + (llmBook.floating ?? 0))) : 10000;
+  const paperLlmDayStart = llmBook?.day_start_equity ?? paperLlmEq;
+  const paperLlmDayPnl = paperLlmEq - paperLlmDayStart;
+  const paperRejEq = rejBook ? (rejBook.total_equity ?? (rejBook.equity + (rejBook.floating ?? 0))) : 10000;
+
+  const activePaperEq = llmActive ? paperLlmEq : paperNoLlmEq;
+  const activePaperDayStart = llmActive ? paperLlmDayStart : paperDayStart;
+  const paperDdPct = activePaperDayStart > 0 ? Math.max(0, ((activePaperDayStart - activePaperEq) / activePaperDayStart) * 100) : 0;
+
+  const eq = isPaperMode ? activePaperEq : (state?.account?.equity ?? 10000);
+  const dayPnl = isPaperMode ? (llmActive ? paperLlmDayPnl : paperNoLlmDayPnl) : (state?.account?.daily_pnl ?? 0);
   const ddPct = isPaperMode ? paperDdPct : (state?.account?.daily_dd_pct ?? 0);
   const maxDdPct = state?.max_daily_drawdown_pct ?? 3.0;
   const ddRatio = maxDdPct > 0 ? Math.min(100, (ddPct / maxDdPct) * 100) : 0;
@@ -212,18 +223,48 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="flex items-center gap-3.5 px-3 py-1 rounded-md cockpit-card text-xs">
-            <div>
-              <div className="text-[#8A9BB5]">{isPaperMode ? 'Paper Equity' : 'MT5 Equity'}</div>
-              <div className="mono font-bold text-sm">${eq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-            </div>
-            <div className="h-6 w-px bg-[#1F2D45]" />
-            <div>
-              <div className="text-[#8A9BB5]">{isPaperMode ? 'Paper Day P&L' : 'Day P&L'}</div>
-              <div className={`mono font-bold text-sm ${dayPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
-                {dayPnl >= 0 ? '+' : ''}${dayPnl.toFixed(2)}
-              </div>
-            </div>
+          <div className="flex items-center gap-3 px-3 py-1 rounded-md cockpit-card text-xs">
+            {isPaperMode ? (
+              <>
+                <div title="Only trades approved by AI Supervisor (mirrors real MT5 Demo/Live when LLM is ON)">
+                  <div className="text-[#06B6D4] font-semibold">Paper + LLM</div>
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="mono font-bold text-sm">
+                      ${paperLlmEq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                    <span className={`mono text-[11px] font-bold ${paperLlmDayPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
+                      {paperLlmDayPnl >= 0 ? '+' : ''}${paperLlmDayPnl.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+                <div className="h-6 w-px bg-[#1F2D45]" />
+                <div title="All Full Entry signals combined (LLM Approved + LLM Rejected = total if LLM were OFF)">
+                  <div className="text-[#8A9BB5]">Paper (No-LLM)</div>
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="mono font-bold text-sm">
+                      ${paperNoLlmEq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                    <span className={`mono text-[11px] font-bold ${paperNoLlmDayPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
+                      {paperNoLlmDayPnl >= 0 ? '+' : ''}${paperNoLlmDayPnl.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <div className="text-[#8A9BB5]">MT5 Equity</div>
+                  <div className="mono font-bold text-sm">${eq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                </div>
+                <div className="h-6 w-px bg-[#1F2D45]" />
+                <div>
+                  <div className="text-[#8A9BB5]">Day P&amp;L</div>
+                  <div className={`mono font-bold text-sm ${dayPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
+                    {dayPnl >= 0 ? '+' : ''}${dayPnl.toFixed(2)}
+                  </div>
+                </div>
+              </>
+            )}
             <div className="h-6 w-px bg-[#1F2D45] hidden md:block" />
             <div className="hidden md:block w-28">
               <div className="flex justify-between mono text-xs">
@@ -315,9 +356,18 @@ export default function App() {
               </div>
               <div className="flex justify-between"><span className="text-[#8A9BB5]">AI Scans</span><span className="mono font-bold">{state?.scans_count ?? 0}</span></div>
               <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Paper · AI Pipeline</div>
-              {Object.entries(state?.paper?.books ?? {}).map(([key, book]) => (
-                <div key={key} className="flex justify-between gap-2"><span className="text-[#8A9BB5] text-[10px]">{book.label}</span><span className="mono font-bold text-[#F59E0B]">${book.equity.toFixed(0)}</span></div>
-              ))}
+              <div className="flex justify-between gap-2" title="Trades approved by AI Supervisor">
+                <span className="text-[#06B6D4] text-[10px]">LLM Approved</span>
+                <span className="mono font-bold text-[#06B6D4]">${paperLlmEq.toFixed(0)}</span>
+              </div>
+              <div className="flex justify-between gap-2" title="Virtual trades rejected by AI Supervisor (or taken when LLM is OFF)">
+                <span className="text-[#8A9BB5] text-[10px]">{llmActive ? 'LLM Rejected' : 'No-LLM Entry'}</span>
+                <span className="mono font-bold text-[#F59E0B]">${paperRejEq.toFixed(0)}</span>
+              </div>
+              <div className="flex justify-between gap-2 pt-0.5 border-t border-[#1F2D45]/50" title="Combined total if LLM veto were OFF">
+                <span className="text-[#8A9BB5] text-[10px]">Total (No-LLM)</span>
+                <span className="mono font-bold text-[#E6EDF7]">${paperNoLlmEq.toFixed(0)}</span>
+              </div>
             </div>
           </div>
         </aside>
