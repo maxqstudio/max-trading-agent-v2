@@ -73,6 +73,7 @@ interface ResearchStatus {
   recency_half_life_days: number;
   dl_min_oos_gain: number;
   ml_min_oos_gain: number;
+  schedule?: { mode: string; label: string; next_run_utc?: string | null; seconds_until_next?: number };
   server_offset_sec: number;
   coverage: CoverageRow[];
   dl_champion: { trained: boolean; val_acc: number };
@@ -222,9 +223,15 @@ export const ResearchView: React.FC<Props> = ({ onToast, symbols }) => {
       <div className="cockpit-card rounded-lg p-3.5 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-0.5 min-w-0 flex-1">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <FlaskConical className="w-4 h-4 text-[#06B6D4] shrink-0" />
-              <h2 className="text-sm font-bold">Calibration &amp; Training Lab — Daily ML + DL Auto-Calibration</h2>
+              <h2 className="text-sm font-bold">Calibration &amp; Training Lab — ML + DL Auto-Calibration</h2>
+              {status?.schedule?.label && (
+                <span className="px-2 py-0.5 rounded bg-[#06B6D4]/15 text-[#06B6D4] mono text-[11px] font-semibold">
+                  {status.schedule.label}
+                  {status.schedule.next_run_utc ? ` · Next: ${status.schedule.next_run_utc}` : ''}
+                </span>
+              )}
             </div>
             <p className="text-xs text-[#8A9BB5] leading-relaxed">
               Strategy parameters stay frozen to prevent overfitting. Replay closed M1 bars and weighted Paper / MT5 outcomes;

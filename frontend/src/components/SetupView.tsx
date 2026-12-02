@@ -61,7 +61,10 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
     setSup(s.supervisor);
     setCal({
       ml_min_probability: s.ai?.ml_min_probability ?? c.ai?.ml_min_probability ?? 0.52,
-      schedule_interval_minutes: s.evolution?.schedule_interval_minutes ?? 1440,
+      schedule_mode: s.evolution?.schedule_mode ?? 'weekly',
+      schedule_weekday_utc: s.evolution?.schedule_weekday_utc ?? 5,
+      schedule_hour_utc: s.evolution?.schedule_hour_utc ?? 2,
+      schedule_custom_days: s.evolution?.schedule_custom_days ?? 3,
       train_window_bars: s.evolution?.train_window_bars ?? 20160,
       recency_half_life_days: s.evolution?.recency_half_life_days ?? 5.0,
       dl_min_oos_gain: s.evolution?.dl_min_oos_gain ?? 0.005,
@@ -171,9 +174,12 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
   const saveCal = async () => {
     setBusy('cal');
     try {
-      await api.saveCalibration({
+      const r = await api.saveCalibration({
         ml_min_probability: Number(cal.ml_min_probability),
-        schedule_interval_minutes: Number(cal.schedule_interval_minutes),
+        schedule_mode: cal.schedule_mode,
+        schedule_weekday_utc: Number(cal.schedule_weekday_utc),
+        schedule_hour_utc: Number(cal.schedule_hour_utc),
+        schedule_custom_days: Number(cal.schedule_custom_days),
         train_window_bars: Number(cal.train_window_bars),
         recency_half_life_days: Number(cal.recency_half_life_days),
         dl_min_oos_gain: Number(cal.dl_min_oos_gain),
@@ -182,7 +188,10 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
         oos_max_drawdown_pct: Number(cal.oos_max_drawdown_pct),
         monte_carlo_p95_max_dd_pct: Number(cal.monte_carlo_p95_max_dd_pct),
       });
-      onToast('ML gate & calibration thresholds saved');
+      if (r.evolution_schedule) {
+        setSetup((prev: any) => (prev ? { ...prev, evolution_schedule: r.evolution_schedule } : prev));
+      }
+      onToast(`Calibration schedule (${r.evolution_schedule?.label || cal.schedule_mode}) & gates saved`);
     } catch (e) {
       onToast(`Could not save calibration settings: ${(e as Error).message}`);
     } finally {
@@ -400,16 +409,77 @@ export const SetupView: React.FC<{ section: 'ai' | 'broker'; onToast: (msg: stri
             </button>
           </div>
           {cal && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              <Num label="ML Min Win Prob" value={cal.ml_min_probability} step={0.01} onChange={(v) => setCal({ ...cal, ml_min_probability: v })} />
-              <Num label="Cadence (min)" value={cal.schedule_interval_minutes} step={60} onChange={(v) => setCal({ ...cal, schedule_interval_minutes: v })} />
-              <Num label="Train Window (bars)" value={cal.train_window_bars} step={1440} onChange={(v) => setCal({ ...cal, train_window_bars: v })} />
-              <Num label="Recency Half-Life (d)" value={cal.recency_half_life_days} step={0.5} onChange={(v) => setCal({ ...cal, recency_half_life_days: v })} />
-              <Num label="DL Min OOS Gain" value={cal.dl_min_oos_gain} step={0.001} onChange={(v) => setCal({ ...cal, dl_min_oos_gain: v })} />
-              <Num label="ML Min Brier Gain" value={cal.ml_min_oos_gain} step={0.001} onChange={(v) => setCal({ ...cal, ml_min_oos_gain: v })} />
-              <Num label="OOS Min PF" value={cal.oos_min_profit_factor} step={0.05} onChange={(v) => setCal({ ...cal, oos_min_profit_factor: v })} />
-              <Num label="OOS Max DD (%)" value={cal.oos_max_drawdown_pct} step={0.5} onChange={(v) => setCal({ ...cal, oos_max_drawdown_pct: v })} />
-              <Num label="MC p95 Max DD (%)" value={cal.monte_carlo_p95_max_dd_pct} step={0.5} onChange={(v) => setCal({ ...cal, monte_carlo_p95_max_dd_pct: v })} />
+            <div className="space-y-3">
+              <div className="cockpit-sub rounded-md p-2.5 space-y-2 border border-[#1F2D45]">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <label className="space-y-1 block">
+                    <span className="text-[#8A9BB5] block truncate">Auto-Train Schedule</span>
+                    <select
+                      value={cal.schedule_mode}
+                      onChange={(e) => setCal({ ...cal, schedule_mode: e.target.value })}
+                      className={inputCls}
+                    >
+                      <option value="weekly">Weekly (Weekend)</option>
+                      <option value="daily">Daily</option>
+                      <option value="monthly">Monthly (1st)</option>
+                      <option value="custom_days">Custom Days</option>
+                    </select>
+                  </label>
+                  {cal.schedule_mode === 'weekly' && (
+                    <label className="space-y-1 block">
+                      <span className="text-[#8A9BB5] block truncate">Day (UTC)</span>
+                      <select
+                        value={cal.schedule_weekday_utc}
+                        onChange={(e) => setCal({ ...cal, schedule_weekday_utc: Number(e.target.value) })}
+                        className={inputCls}
+                      >
+                        <option value={5}>Saturday (Market Closed)</option>
+                        <option value={6}>Sunday</option>
+                        <option value={0}>Monday</option>
+                        <option value={1}>Tuesday</option>
+                        <option value={2}>Wednesday</option>
+                        <option value={3}>Thursday</option>
+                        <option value={4}>Friday</option>
+                      </select>
+                    </label>
+                  )}
+                  {cal.schedule_mode === 'custom_days' && (
+                    <Num
+                      label="Every (days)"
+                      value={cal.schedule_custom_days}
+                      step={1}
+                      onChange={(v) => setCal({ ...cal, schedule_custom_days: Math.max(1, Math.min(30, Math.round(v))) })}
+                    />
+                  )}
+                  <Num
+                    label="Run Hour (UTC)"
+                    value={cal.schedule_hour_utc}
+                    step={1}
+                    onChange={(v) => setCal({ ...cal, schedule_hour_utc: Math.max(0, Math.min(23, Math.round(v))) })}
+                  />
+                </div>
+                {setup.evolution_schedule && (
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] mono pt-1 border-t border-[#1F2D45]/70">
+                    <span className="text-[#06B6D4] font-semibold">{setup.evolution_schedule.label}</span>
+                    {setup.evolution_schedule.next_run_utc && (
+                      <span className="text-[#8A9BB5]">
+                        Next: <b className="text-[#E6EDF7]">{setup.evolution_schedule.next_run_utc}</b>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <Num label="ML Min Win Prob" value={cal.ml_min_probability} step={0.01} onChange={(v) => setCal({ ...cal, ml_min_probability: v })} />
+                <Num label="Train Window (bars)" value={cal.train_window_bars} step={1440} onChange={(v) => setCal({ ...cal, train_window_bars: v })} />
+                <Num label="Recency Half-Life (d)" value={cal.recency_half_life_days} step={0.5} onChange={(v) => setCal({ ...cal, recency_half_life_days: v })} />
+                <Num label="DL Min OOS Gain" value={cal.dl_min_oos_gain} step={0.001} onChange={(v) => setCal({ ...cal, dl_min_oos_gain: v })} />
+                <Num label="ML Min Brier Gain" value={cal.ml_min_oos_gain} step={0.001} onChange={(v) => setCal({ ...cal, ml_min_oos_gain: v })} />
+                <Num label="OOS Min PF" value={cal.oos_min_profit_factor} step={0.05} onChange={(v) => setCal({ ...cal, oos_min_profit_factor: v })} />
+                <Num label="OOS Max DD (%)" value={cal.oos_max_drawdown_pct} step={0.5} onChange={(v) => setCal({ ...cal, oos_max_drawdown_pct: v })} />
+                <Num label="MC p95 Max DD (%)" value={cal.monte_carlo_p95_max_dd_pct} step={0.5} onChange={(v) => setCal({ ...cal, monte_carlo_p95_max_dd_pct: v })} />
+              </div>
             </div>
           )}
         </div>

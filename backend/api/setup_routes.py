@@ -107,6 +107,10 @@ class ShieldsSetupRequest(BaseModel):
 
 class CalibrationSetupRequest(BaseModel):
     ml_min_probability: float | None = Field(default=None, ge=0.40, le=0.85)
+    schedule_mode: Literal["daily", "weekly", "monthly", "custom_days"] | None = None
+    schedule_weekday_utc: int | None = Field(default=None, ge=0, le=6)
+    schedule_hour_utc: int | None = Field(default=None, ge=0, le=23)
+    schedule_custom_days: int | None = Field(default=None, ge=1, le=30)
     schedule_interval_minutes: int | None = Field(default=None, ge=60, le=10080)
     train_window_bars: int | None = Field(default=None, ge=2000, le=80640)
     recency_half_life_days: float | None = Field(default=None, ge=1.0, le=30.0)
@@ -251,6 +255,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             "shields": orch.config.shields.model_dump(),
             "ai": orch.config.ai.model_dump(),
             "evolution": orch.config.evolution.model_dump(),
+            "evolution_schedule": orch.calibration_schedule_info(),
             "instruments": orch.config.instruments.model_dump(),
             "paper": {
                 "start_equity": orch.config.paper.start_equity,
@@ -478,9 +483,22 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             orch.config.evolution = orch.config.evolution.model_copy(update=changes)
             save_local_config("evolution", orch.config.evolution.model_dump())
         orch.apply_active_config(orch.config)
-        if "schedule_interval_minutes" in changes:
+        if any(
+            k in changes
+            for k in (
+                "schedule_mode",
+                "schedule_weekday_utc",
+                "schedule_hour_utc",
+                "schedule_custom_days",
+                "schedule_interval_minutes",
+            )
+        ):
             orch.notify_schedule_changed()
-        return {"ai": orch.config.ai.model_dump(), "evolution": orch.config.evolution.model_dump()}
+        return {
+            "ai": orch.config.ai.model_dump(),
+            "evolution": orch.config.evolution.model_dump(),
+            "evolution_schedule": orch.calibration_schedule_info(),
+        }
 
     @api.put("/setup/instruments")
     async def put_instruments(req: InstrumentsSetupRequest) -> dict[str, Any]:
