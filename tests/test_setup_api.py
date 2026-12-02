@@ -349,12 +349,17 @@ def test_setup_changes_apply_live_without_restart(client):
     c, _, orch = client
     c.portal.call(orch.db.connect)
 
-    # Calibration cadence wakes scheduler event immediately & updates gate.active_config
+    # Calibration schedule mode & cadence wake scheduler event immediately & update gate.active_config
     orch._schedule_changed.clear()
-    r_cal = c.put("/api/setup/calibration", json={"schedule_interval_minutes": 4320})
+    r_cal = c.put(
+        "/api/setup/calibration",
+        json={"schedule_mode": "custom_days", "schedule_custom_days": 3, "schedule_hour_utc": 2},
+    )
     assert r_cal.status_code == 200, r_cal.text
-    assert orch.config.evolution.schedule_interval_minutes == 4320
-    assert orch.gate.active_config.evolution.schedule_interval_minutes == 4320
+    assert orch.config.evolution.schedule_mode == "custom_days"
+    assert orch.config.evolution.schedule_custom_days == 3
+    assert orch.gate.active_config.evolution.schedule_mode == "custom_days"
+    assert r_cal.json()["evolution_schedule"]["mode"] == "custom_days"
     assert orch._schedule_changed.is_set()
 
     # Instruments order_ttl_ms propagates directly to IdempotentOrderStateMachine

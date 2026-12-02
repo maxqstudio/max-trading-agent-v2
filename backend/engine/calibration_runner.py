@@ -322,6 +322,7 @@ async def build_research_status(orch: TradingOrchestrator) -> dict[str, Any]:
         "recency_half_life_days": orch.config.evolution.recency_half_life_days,
         "dl_min_oos_gain": orch.config.evolution.dl_min_oos_gain,
         "ml_min_oos_gain": orch.config.evolution.ml_min_oos_gain,
+        "schedule": orch.calibration_schedule_info(),
         "server_offset_sec": offset,
         "coverage": coverage,
         "dl_champion": {

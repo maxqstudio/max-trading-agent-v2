@@ -254,6 +254,7 @@ class TradingOrchestrator:
         self.alert_callback: Any | None = None
         self.evolution_running: bool = False
         self._schedule_changed = asyncio.Event()
+        self._rollback_retrain_due: bool = False
         self._champion_lock = asyncio.Lock()
         self.last_research_audit: dict[str, Any] | None = None
         self._warmup_triggered: bool = False
@@ -388,10 +389,27 @@ class TradingOrchestrator:
         """Wake the background calibration scheduler so it picks up a new cadence immediately."""
         self._schedule_changed.set()
 
+    def last_calibration_utc(self) -> Any:
+        from backend.evolution.schedule import parse_utc_timestamp
+
+        audit = self.last_research_audit or {}
+        return parse_utc_timestamp(audit.get("generated_utc"))
+
+    def calibration_schedule_info(self) -> dict[str, Any]:
+        from backend.evolution.schedule import schedule_summary
+
+        return schedule_summary(self.config.evolution, last_run_utc=self.last_calibration_utc())
+
     def apply_active_config(self, cfg: TradingConfig) -> None:
         old_tf = normalize_timeframe(self.config.instruments.primary_timeframe)
         new_tf = normalize_timeframe(cfg.instruments.primary_timeframe)
-        old_cadence = self.config.evolution.schedule_interval_minutes
+        old_sched = (
+            self.config.evolution.schedule_mode,
+            self.config.evolution.schedule_weekday_utc,
+            self.config.evolution.schedule_hour_utc,
+            self.config.evolution.schedule_custom_days,
+            self.config.evolution.schedule_interval_minutes,
+        )
         self.config = cfg
         if old_tf != new_tf:
             self._last_eval_tf_ts.clear()
@@ -407,7 +425,14 @@ class TradingOrchestrator:
         self.rl_exit.be_trigger_r = cfg.ai.rl_exit_be_trigger_r
         self.rl_exit.trail_trigger_r = cfg.ai.rl_exit_trail_trigger_r
         self.gate.active_config = cfg
-        if cfg.evolution.schedule_interval_minutes != old_cadence:
+        new_sched = (
+            cfg.evolution.schedule_mode,
+            cfg.evolution.schedule_weekday_utc,
+            cfg.evolution.schedule_hour_utc,
+            cfg.evolution.schedule_custom_days,
+            cfg.evolution.schedule_interval_minutes,
+        )
+        if new_sched != old_sched:
             self._schedule_changed.set()
 
     async def _save_governor(self) -> None:
@@ -2318,6 +2343,8 @@ class TradingOrchestrator:
             restored = gate.check_live_rollback_guard(self.account.equity, trade_closed=True)
             if restored is not None:
                 await self._commit_rollback(gate, restored.version_id)
+                self._rollback_retrain_due = True
+                self.notify_schedule_changed()
             else:
                 await self.db.save_snapshot(gate.active_snapshot)
                 self.gate = gate
@@ -2329,6 +2356,9 @@ class TradingOrchestrator:
             restored = gate.rollback_to(version_id, auto=auto)
             if restored is not None:
                 await self._commit_rollback(gate, restored.version_id)
+                if auto:
+                    self._rollback_retrain_due = True
+                    self.notify_schedule_changed()
             return restored
 
     async def get_research_status(self) -> dict[str, Any]:

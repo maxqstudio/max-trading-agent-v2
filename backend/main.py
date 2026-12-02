@@ -17,6 +17,7 @@ from backend.bridge.simulator import SimulatedMT5Bridge
 from backend.core.config import EnvSettings, load_trading_config
 from backend.core.models import TradingMode
 from backend.engine.orchestrator import TradingOrchestrator
+from backend.evolution.schedule import seconds_until_next_calibration
 from backend.notifications.telegram_bot import TelegramControlBot
 from backend.storage.database import Database
 
@@ -71,12 +72,19 @@ def build_runtime(sim_mode: bool = False, config_path: str = "config/default.yam
 
             bg_tasks.append(asyncio.create_task(_sim_loop()))
 
-        # Scheduled self-improvement loop + periodic AI Supervisor Desk Brief
+        # Scheduled self-improvement loop (daily / weekly Sat 02:00 UTC / monthly / custom_days)
+        # + immediate re-calibration if Champion hits Auto-Rollback.
         async def _evolution_scheduler() -> None:
-            last_run = time.monotonic()
             while True:
-                interval_sec = max(300, orchestrator.config.evolution.schedule_interval_minutes * 60)
-                remaining = (last_run + interval_sec) - time.monotonic()
+                if orchestrator._rollback_retrain_due:
+                    orchestrator._rollback_retrain_due = False
+                    with contextlib.suppress(Exception):
+                        await orchestrator.run_evolution_cycle()
+                    continue
+                remaining, _ = seconds_until_next_calibration(
+                    orchestrator.config.evolution,
+                    last_run_utc=orchestrator.last_calibration_utc(),
+                )
                 if remaining > 0:
                     orchestrator._schedule_changed.clear()
                     try:
@@ -84,7 +92,6 @@ def build_runtime(sim_mode: bool = False, config_path: str = "config/default.yam
                         continue
                     except asyncio.TimeoutError:
                         pass
-                last_run = time.monotonic()
                 with contextlib.suppress(Exception):
                     await orchestrator.run_evolution_cycle()
 

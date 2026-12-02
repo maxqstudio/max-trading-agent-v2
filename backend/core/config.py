@@ -80,7 +80,11 @@ class AIConfig(BaseModel):
 
 
 class EvolutionConfig(BaseModel):
-    schedule_interval_minutes: int = 1440  # 24h retrain cadence (reduces multiple-testing selection bias)
+    schedule_mode: Literal["daily", "weekly", "monthly", "custom_days"] = "weekly"
+    schedule_weekday_utc: int = 5  # 0=Mon .. 5=Sat, 6=Sun (used in "weekly")
+    schedule_hour_utc: int = 2  # 02:00 UTC (market closed on Saturday)
+    schedule_custom_days: int = 3  # used in "custom_days" (1..30 days)
+    schedule_interval_minutes: int = 1440  # legacy fallback field kept for backwards compatibility
     min_bars_for_wfo: int = 220
     oos_min_trades: int = 20
     oos_min_profit_factor: float = 1.20
