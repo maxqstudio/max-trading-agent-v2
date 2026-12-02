@@ -75,6 +75,15 @@ def authorize(orch,name,signal,spec,spread_pts,context=None,*,ml_probability=.5,
     if ledger.day!=today:
         ledger.day,ledger.day_start=today,account.equity
         account.day_start_equity=account.equity
+        for bname,b in orch.paper_books.items():
+            if bname=="full":
+                continue
+            b_float=0.0
+            for p in b.positions.values():
+                tk=orch.ticks.get(p.symbol)
+                px=(tk.bid if p.side==Side.BUY else tk.ask) if tk else p.entry_price
+                b_float+=orch._paper_money(p,orch._paper_exit_px(p,px))-orch.paper_costs(p.symbol)["commission_per_lot"]*p.volume
+            b.day,b.day_start=today,round(b.equity+b_float,2)
     risk=PortfolioRiskManager(orch.config.risk)
     risk.killed,risk.paused=orch.risk.killed,orch.risk.paused
     risk.consecutive_losses,risk.cooldown_until_ts=ledger.losses,ledger.cooldown

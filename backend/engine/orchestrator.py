@@ -1822,10 +1822,19 @@ class TradingOrchestrator:
                     "current_price": px, "sl": p.sl, "tp": p.tp, "strategy_id": p.strategy_id,
                     "profit": self._paper_money(p, px), "open_time": p.open_time,
                 })
-            books[name] = {"label": PAPER_LABELS[name], "equity": book.equity, "positions": out}
+            floating = round(sum(float(item["profit"]) for item in out), 2)
+            books[name] = {
+                "label": PAPER_LABELS[name],
+                "equity": round(book.equity, 2),
+                "floating": floating,
+                "total_equity": round(book.equity + floating, 2),
+                "day_start_equity": round(book.day_start, 2),
+                "positions": out,
+            }
         return {
             "equity": paper_balance(self),
             "day_start_equity": self.paper_books["full"].day_start,
+            "llm_active": bool(self.supervisor.active),
             "positions": [p for b in books.values() for p in b["positions"]],
             "books": books,
         }
