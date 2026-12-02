@@ -253,6 +253,7 @@ class TradingOrchestrator:
         self.ws_clients: set[Any] = set()
         self.alert_callback: Any | None = None
         self.evolution_running: bool = False
+        self._schedule_changed = asyncio.Event()
         self._champion_lock = asyncio.Lock()
         self.last_research_audit: dict[str, Any] | None = None
         self._warmup_triggered: bool = False
@@ -383,20 +384,31 @@ class TradingOrchestrator:
             )
             await self._save_governor()
 
+    def notify_schedule_changed(self) -> None:
+        """Wake the background calibration scheduler so it picks up a new cadence immediately."""
+        self._schedule_changed.set()
+
     def apply_active_config(self, cfg: TradingConfig) -> None:
         old_tf = normalize_timeframe(self.config.instruments.primary_timeframe)
         new_tf = normalize_timeframe(cfg.instruments.primary_timeframe)
+        old_cadence = self.config.evolution.schedule_interval_minutes
         self.config = cfg
         if old_tf != new_tf:
             self._last_eval_tf_ts.clear()
         self.supervisor.settings = _supervisor_settings(cfg)
         self.risk.config = cfg.risk
         self.shields.config = cfg.shields
+        self.order_sm.order_ttl_ms = cfg.instruments.order_ttl_ms
+        self.filter_learner.min_samples = cfg.filters.min_samples
         self.suite = StrategySuite.from_config(cfg)
         self.governor.config = cfg.governor
         self.governor.ensure_strategies(list(cfg.strategies.keys()))
+        self.bandit.forgetting_factor = cfg.ai.bandit_forgetting_factor
         self.rl_exit.be_trigger_r = cfg.ai.rl_exit_be_trigger_r
         self.rl_exit.trail_trigger_r = cfg.ai.rl_exit_trail_trigger_r
+        self.gate.active_config = cfg
+        if cfg.evolution.schedule_interval_minutes != old_cadence:
+            self._schedule_changed.set()
 
     async def _save_governor(self) -> None:
         await self.db.set_kv("governor_state_v1", self.governor.to_dict(), utc_now_ms())

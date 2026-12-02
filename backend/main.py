@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import contextlib
 import multiprocessing
+import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -72,9 +73,18 @@ def build_runtime(sim_mode: bool = False, config_path: str = "config/default.yam
 
         # Scheduled self-improvement loop + periodic AI Supervisor Desk Brief
         async def _evolution_scheduler() -> None:
-            interval_sec = max(300, config.evolution.schedule_interval_minutes * 60)
+            last_run = time.monotonic()
             while True:
-                await asyncio.sleep(interval_sec)
+                interval_sec = max(300, orchestrator.config.evolution.schedule_interval_minutes * 60)
+                remaining = (last_run + interval_sec) - time.monotonic()
+                if remaining > 0:
+                    orchestrator._schedule_changed.clear()
+                    try:
+                        await asyncio.wait_for(orchestrator._schedule_changed.wait(), timeout=remaining)
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
+                last_run = time.monotonic()
                 with contextlib.suppress(Exception):
                     await orchestrator.run_evolution_cycle()
 

@@ -273,6 +273,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             if news_buffer is not None:
                 sh.news_buffer_minutes = news_buffer
             save_local_config("shields", sh.model_dump())
+        orch.apply_active_config(orch.config)
         return orch.filters_view()
 
     @api.put("/setup/paper")
@@ -287,6 +288,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             book.equity=round(book.equity+delta,2)
             book.day_start=round(book.day_start+delta,2)
         save_local_config("paper",orch.config.paper.model_dump())
+        orch.apply_active_config(orch.config)
         await orch._save_paper()
         if orch.governor.peak_equity > 0:
             orch.governor.peak_equity = max(req.start_equity, orch.governor.peak_equity + delta)
@@ -300,6 +302,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             update={"commission_per_lot": req.commission_per_lot, "slippage_points": req.slippage_points}
         )
         save_local_config("paper", orch.config.paper.model_dump())
+        orch.apply_active_config(orch.config)
         return costs_view()
 
     @api.put("/setup/llm")
@@ -475,6 +478,8 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
             orch.config.evolution = orch.config.evolution.model_copy(update=changes)
             save_local_config("evolution", orch.config.evolution.model_dump())
         orch.apply_active_config(orch.config)
+        if "schedule_interval_minutes" in changes:
+            orch.notify_schedule_changed()
         return {"ai": orch.config.ai.model_dump(), "evolution": orch.config.evolution.model_dump()}
 
     @api.put("/setup/instruments")
@@ -520,7 +525,7 @@ def register_setup_routes(api: APIRouter, orch: TradingOrchestrator, env_path: s
         changes = req.model_dump(exclude_none=True)
         new = orch.config.supervisor.model_copy(update=changes)
         orch.config.supervisor = new
-        orch.apply_supervisor_config()
+        orch.apply_active_config(orch.config)
         save_local_config("supervisor", new.model_dump())
         return {"supervisor": supervisor_view()}
 

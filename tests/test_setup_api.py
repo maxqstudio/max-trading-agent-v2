@@ -343,3 +343,29 @@ def test_full_settings_ui_endpoints(client):
     assert orch.config.instruments.entry_symbols == ["XAUUSD"]
     assert orch.config.instruments.order_ttl_ms == 2000
     assert c.put("/api/setup/instruments", json={"entry_symbols": ["FAKEUSD"]}).status_code == 400
+
+
+def test_setup_changes_apply_live_without_restart(client):
+    c, _, orch = client
+    c.portal.call(orch.db.connect)
+
+    # Calibration cadence wakes scheduler event immediately & updates gate.active_config
+    orch._schedule_changed.clear()
+    r_cal = c.put("/api/setup/calibration", json={"schedule_interval_minutes": 4320})
+    assert r_cal.status_code == 200, r_cal.text
+    assert orch.config.evolution.schedule_interval_minutes == 4320
+    assert orch.gate.active_config.evolution.schedule_interval_minutes == 4320
+    assert orch._schedule_changed.is_set()
+
+    # Instruments order_ttl_ms propagates directly to IdempotentOrderStateMachine
+    r_inst = c.put("/api/setup/instruments", json={"order_ttl_ms": 2500})
+    assert r_inst.status_code == 200, r_inst.text
+    assert orch.order_sm.order_ttl_ms == 2500
+    assert orch.gate.active_config.instruments.order_ttl_ms == 2500
+
+    # Filters min_samples propagates directly to FilterLearner
+    r_flt = c.put("/api/setup/filters", json={"min_samples": 18})
+    assert r_flt.status_code == 200, r_flt.text
+    assert orch.filter_learner.min_samples == 18
+    assert orch.gate.active_config.filters.min_samples == 18
+
