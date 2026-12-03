@@ -26,7 +26,7 @@ async def test_previous_online_learning_uses_each_selected_closed_outcome_once(t
         await orch._update_paper_positions_on_tick(tick,utc_now_ms()//1000)
         await orch._update_paper_positions_on_tick(tick,utc_now_ms()//1000)
         assert one.call_count==two.call_count==1
-        assert len(await db.list_trades())==1
+        assert len(await db.list_trades())==(2 if verdict=="approve" else 1)
         assert len(await db.list_experiences())==1
         state=await db.get_kv("rl_unified_online_v1")
         assert len(state["receipts"])==1
