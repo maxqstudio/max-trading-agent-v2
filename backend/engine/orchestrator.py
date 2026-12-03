@@ -1257,11 +1257,9 @@ class TradingOrchestrator:
         books: tuple[str, ...] = VETOED_BOOKS, veto: str = "", context: dict[str, Any] | None = None,
         *, entry_features: list[float] | None = None,
     ) -> None:
-        """Fill a trade virtually at bid/ask in the given paper books (one position per symbol)."""
-        if len(books)!=1:
-            raise ValueError("Exclusive paper entry requires exactly one category")
-        if any(sym in book.positions for book in self.paper_books.values()):
-            return
+        """Fill a trade virtually at bid/ask in the given paper books (one position per symbol per book)."""
+        if len(books) != 1:
+            raise ValueError("Paper entry requires exactly one book")
         ctx = context or {}
         tick = self.ticks.get(sym)
         if tick is None or risk_dec.volume <= 0:
@@ -1515,15 +1513,18 @@ class TradingOrchestrator:
                 dl_confidence=p.dl_conf,
                 exit_reason=reason,
             )
-            await self.experiences.record(trade, source="PAPER", book=name, features=p.entry_features, journal=True)
+            if name == "full":
+                await self.experiences.record(trade, source="PAPER", book=name, features=p.entry_features, journal=True)
+            else:
+                await self.db.save_trade(trade)
             changed = True
             book.positions.pop(tk.symbol, None)
             book.equity = round(book.equity + pnl-p.partial_realized, 2)
-            ledger = self.paper_books["full"]
-            ledger.losses = ledger.losses+1 if pnl < 0 else 0
-            if ledger.losses >= self.config.risk.consecutive_loss_limit:
-                ledger.cooldown = now_sec+self.config.risk.consecutive_loss_cooldown_min*60
-            await self._learn_from_unvetoed(p, net_r, pnl, now_sec)
+            book.losses = book.losses + 1 if pnl < 0 else 0
+            if book.losses >= self.config.risk.consecutive_loss_limit:
+                book.cooldown = now_sec + self.config.risk.consecutive_loss_cooldown_min * 60
+            if name == "full":
+                await self._learn_from_unvetoed(p, net_r, pnl, now_sec)
             if p.diagnostic_id:
                 await self.signal_stage_by_id(p.diagnostic_id,"ENTRY","CLOSED",f"{reason}: {net_r:+.3f}R; {pnl:+.2f}")
             await self._log_decision(
@@ -1561,7 +1562,7 @@ class TradingOrchestrator:
     async def _learn_from_unvetoed(self, p: ShadowPosition, r: float, pnl: float, now_sec: int) -> None:
         """Online learning from a closed "No Veto" trade. The labels are market results only;
         the supervisor's verdict is never a training target (it is only counted for the scoreboard)."""
-        receipt=f"PAPER:{p.version_id}:{p.symbol}:{p.open_time}"
+        receipt = f"PAPER:{p.symbol}:{p.open_time}"
         if receipt in self.online_rl_ids:
             return
         if receipt not in self.online_rl_ids:

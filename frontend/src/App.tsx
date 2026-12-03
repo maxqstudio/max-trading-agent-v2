@@ -96,25 +96,23 @@ export default function App() {
   const activePosForChart = toChartPosition(activeMt5Pos, activePaperPos);
   const isPaperMode = (state?.trading_mode ?? 'SHADOW_ONLY') === 'SHADOW_ONLY';
   const paperFloating = paperPositions.reduce((acc, p) => acc + p.profit, 0);
-  const paperBalance = state?.paper?.equity ?? 10000;
-  const paperDayStart = state?.paper?.day_start_equity ?? paperBalance;
-  const paperNoLlmEq = paperBalance + paperFloating;
-  const paperNoLlmDayPnl = paperNoLlmEq - paperDayStart;
 
   const llmBook = state?.paper?.books?.veto;
-  const rejBook = state?.paper?.books?.full;
+  const fullBook = state?.paper?.books?.full;
   const llmActive = Boolean(state?.paper?.llm_active ?? state?.supervisor?.enabled);
   const paperLlmEq = llmBook ? (llmBook.total_equity ?? (llmBook.equity + (llmBook.floating ?? 0))) : 10000;
   const paperLlmDayStart = llmBook?.day_start_equity ?? paperLlmEq;
   const paperLlmDayPnl = paperLlmEq - paperLlmDayStart;
-  const paperRejEq = rejBook ? (rejBook.total_equity ?? (rejBook.equity + (rejBook.floating ?? 0))) : 10000;
+  const paperFullEq = fullBook ? (fullBook.total_equity ?? (fullBook.equity + (fullBook.floating ?? 0))) : 10000;
+  const paperFullDayStart = fullBook?.day_start_equity ?? paperFullEq;
+  const paperFullDayPnl = paperFullEq - paperFullDayStart;
 
-  const activePaperEq = llmActive ? paperLlmEq : paperNoLlmEq;
-  const activePaperDayStart = llmActive ? paperLlmDayStart : paperDayStart;
+  const activePaperEq = llmActive ? paperLlmEq : paperFullEq;
+  const activePaperDayStart = llmActive ? paperLlmDayStart : paperFullDayStart;
   const paperDdPct = activePaperDayStart > 0 ? Math.max(0, ((activePaperDayStart - activePaperEq) / activePaperDayStart) * 100) : 0;
 
   const eq = isPaperMode ? activePaperEq : (state?.account?.equity ?? 10000);
-  const dayPnl = isPaperMode ? (llmActive ? paperLlmDayPnl : paperNoLlmDayPnl) : (state?.account?.daily_pnl ?? 0);
+  const dayPnl = isPaperMode ? (llmActive ? paperLlmDayPnl : paperFullDayPnl) : (state?.account?.daily_pnl ?? 0);
   const ddPct = isPaperMode ? paperDdPct : (state?.account?.daily_dd_pct ?? 0);
   const maxDdPct = state?.max_daily_drawdown_pct ?? 3.0;
   const ddRatio = maxDdPct > 0 ? Math.min(100, (ddPct / maxDdPct) * 100) : 0;
@@ -226,8 +224,8 @@ export default function App() {
           <div className="flex items-center gap-3 px-3 py-1 rounded-md cockpit-card text-xs">
             {isPaperMode ? (
               <>
-                <div title="Only trades approved by AI Supervisor (mirrors real MT5 Demo/Live when LLM is ON)">
-                  <div className="text-[#06B6D4] font-semibold">Paper + LLM</div>
+                <div title="Full Entry + LLM: enters only after AI Supervisor APPROVE/REDUCE">
+                  <div className="text-[#06B6D4] font-semibold">Full Entry + LLM</div>
                   <div className="flex items-baseline gap-1.5">
                     <span className="mono font-bold text-sm">
                       ${paperLlmEq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -238,14 +236,14 @@ export default function App() {
                   </div>
                 </div>
                 <div className="h-6 w-px bg-[#1F2D45]" />
-                <div title="All Full Entry signals combined (LLM Approved + LLM Rejected = total if LLM were OFF)">
-                  <div className="text-[#8A9BB5]">Paper (No-LLM)</div>
+                <div title="Full Entry (No-LLM): opens directly without calling LLM">
+                  <div className="text-[#8A9BB5]">Full Entry</div>
                   <div className="flex items-baseline gap-1.5">
                     <span className="mono font-bold text-sm">
-                      ${paperNoLlmEq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      ${paperFullEq.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </span>
-                    <span className={`mono text-[11px] font-bold ${paperNoLlmDayPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
-                      {paperNoLlmDayPnl >= 0 ? '+' : ''}${paperNoLlmDayPnl.toFixed(2)}
+                    <span className={`mono text-[11px] font-bold ${paperFullDayPnl >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
+                      {paperFullDayPnl >= 0 ? '+' : ''}${paperFullDayPnl.toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -356,17 +354,13 @@ export default function App() {
               </div>
               <div className="flex justify-between"><span className="text-[#8A9BB5]">AI Scans</span><span className="mono font-bold">{state?.scans_count ?? 0}</span></div>
               <div className="pt-1 border-t border-[#1F2D45]/70 text-[10px] uppercase tracking-wider text-[#64748B] font-bold">Paper · AI Pipeline</div>
-              <div className="flex justify-between gap-2" title="Trades approved by AI Supervisor">
-                <span className="text-[#06B6D4] text-[10px]">LLM Approved</span>
+              <div className="flex justify-between gap-2" title="Opens directly on every qualifying signal without calling LLM">
+                <span className="text-[#8A9BB5] text-[10px]">Full Entry</span>
+                <span className="mono font-bold text-[#F59E0B]">${paperFullEq.toFixed(0)}</span>
+              </div>
+              <div className="flex justify-between gap-2" title="Opens only after AI Supervisor APPROVE/REDUCE">
+                <span className="text-[#06B6D4] text-[10px]">Full Entry + LLM</span>
                 <span className="mono font-bold text-[#06B6D4]">${paperLlmEq.toFixed(0)}</span>
-              </div>
-              <div className="flex justify-between gap-2" title="Virtual trades rejected by AI Supervisor (or taken when LLM is OFF)">
-                <span className="text-[#8A9BB5] text-[10px]">{llmActive ? 'LLM Rejected' : 'No-LLM Entry'}</span>
-                <span className="mono font-bold text-[#F59E0B]">${paperRejEq.toFixed(0)}</span>
-              </div>
-              <div className="flex justify-between gap-2 pt-0.5 border-t border-[#1F2D45]/50" title="Combined total if LLM veto were OFF">
-                <span className="text-[#8A9BB5] text-[10px]">Total (No-LLM)</span>
-                <span className="mono font-bold text-[#E6EDF7]">${paperNoLlmEq.toFixed(0)}</span>
               </div>
             </div>
           </div>

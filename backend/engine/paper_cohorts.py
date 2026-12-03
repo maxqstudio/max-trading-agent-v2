@@ -1,4 +1,7 @@
-"""Two exclusive paper modes using the original RL1 -> ML(with DL) entry pipeline."""
+"""Two independent parallel paper books sharing the same RL1 -> ML(with DL) -> Risk pipeline:
+- ``full`` (Full Entry): opens immediately on every qualifying signal WITHOUT calling LLM.
+- ``veto`` (Full Entry + LLM): runs the same signal through the AI Supervisor LLM gate and opens only on APPROVE/REDUCE.
+"""
 import asyncio
 import logging
 from copy import deepcopy
@@ -51,42 +54,33 @@ def evaluate_full_entry(orch,symbol,signals,bars,assess,spec,dl,spread_pts,htf,i
 
 
 def paper_balance(orch):
-    start=orch.config.paper.start_equity
-    return start+sum(book.equity-start for book in orch.paper_books.values())
+    primary = "veto" if orch.supervisor.active else "full"
+    return orch.paper_books[primary].equity
 
 
 def account_context(orch,name):
+    book=orch.paper_books[name]
     floating,positions=0.,[]
-    for book in orch.paper_books.values():
-        for p in book.positions.values():
-            tick=orch.ticks.get(p.symbol)
-            price=(tick.bid if p.side==Side.BUY else tick.ask) if tick else p.entry_price
-            floating+=orch._paper_money(p,orch._paper_exit_px(p,price))-orch.paper_costs(p.symbol)["commission_per_lot"]*p.volume
-            positions.append(LivePosition(ticket=len(positions)+1,symbol=p.symbol,side=p.side,volume=p.volume,
-                open_price=p.entry_price,current_price=price,sl=p.sl,tp=p.tp))
-    balance=paper_balance(orch)
-    return AccountState(balance=balance,equity=balance+floating,day_start_equity=orch.paper_books["full"].day_start),positions
+    for p in book.positions.values():
+        tick=orch.ticks.get(p.symbol)
+        price=(tick.bid if p.side==Side.BUY else tick.ask) if tick else p.entry_price
+        floating+=orch._paper_money(p,orch._paper_exit_px(p,price))-orch.paper_costs(p.symbol)["commission_per_lot"]*p.volume
+        positions.append(LivePosition(ticket=len(positions)+1,symbol=p.symbol,side=p.side,volume=p.volume,
+            open_price=p.entry_price,current_price=price,sl=p.sl,tp=p.tp))
+    balance=book.equity
+    return AccountState(balance=balance,equity=balance+floating,day_start_equity=book.day_start),positions
 
 
 def authorize(orch,name,signal,spec,spread_pts,context=None,*,ml_probability=.5,bandit_weight=.25):
-    ledger=orch.paper_books["full"]
+    book=orch.paper_books[name]
     account,positions=account_context(orch,name)
     today=datetime.now(timezone.utc).date().isoformat()
-    if ledger.day!=today:
-        ledger.day,ledger.day_start=today,account.equity
-        account.day_start_equity=account.equity
-        for bname,b in orch.paper_books.items():
-            if bname=="full":
-                continue
-            b_float=0.0
-            for p in b.positions.values():
-                tk=orch.ticks.get(p.symbol)
-                px=(tk.bid if p.side==Side.BUY else tk.ask) if tk else p.entry_price
-                b_float+=orch._paper_money(p,orch._paper_exit_px(p,px))-orch.paper_costs(p.symbol)["commission_per_lot"]*p.volume
-            b.day,b.day_start=today,round(b.equity+b_float,2)
+    if book.day!=today:
+        book.day,book.day_start=today,round(account.equity,2)
+        account.day_start_equity=book.day_start
     risk=PortfolioRiskManager(orch.config.risk)
     risk.killed,risk.paused=orch.risk.killed,orch.risk.paused
-    risk.consecutive_losses,risk.cooldown_until_ts=ledger.losses,ledger.cooldown
+    risk.consecutive_losses,risk.cooldown_until_ts=book.losses,book.cooldown
     decision=risk.evaluate_entry(signal,account,positions,spec,spread_pts,ml_probability,bandit_weight,utc_now_ms()//1000,
         commission_per_lot=orch.paper_costs(signal.symbol)["commission_per_lot"])
     loss=(abs(signal.entry_price-decision.adjusted_sl)/spec.tick_size*spec.tick_value+orch.paper_costs(signal.symbol)["commission_per_lot"])*decision.volume
@@ -128,14 +122,17 @@ async def explain(orch,name,symbol,code,detail,*,status=None,emit=True):
 
 
 async def scan_cohorts(orch,symbol,*,signals,bars,assess,spec,dl,spread_pts,htf,ichi,previous_day):
-    ledger=orch.paper_books["full"]
+    full_book=orch.paper_books["full"]
+    veto_book=orch.paper_books["veto"]
     tick=orch.ticks.get(symbol)
     if not orch.config.paper.enabled or tick is None:return
     if orch.config.instruments.entry_symbols is not None and symbol not in orch.config.instruments.entry_symbols:return
-    if any(symbol in b.positions or symbol in b.reviewing for b in orch.paper_books.values()):return
-    if ledger.scanned.get(symbol)==bars[-1].timestamp:return
+    need_full=symbol not in full_book.positions
+    need_veto=orch.supervisor.active and symbol not in veto_book.positions and symbol not in veto_book.reviewing
+    if not need_full and not need_veto:return
+    if full_book.scanned.get(symbol)==bars[-1].timestamp:return
     if abs(utc_now_ms()-tick.timestamp_ms)>15000:return
-    ledger.scanned[symbol]=bars[-1].timestamp
+    full_book.scanned[symbol]=bars[-1].timestamp
     if signals:
         orch._track_governor_shadows(signals,bars[-1].timestamp,spread_pts,spec)
     entry=evaluate_full_entry(orch,symbol,signals,bars,assess,spec,dl,spread_pts,htf,ichi,previous_day,explore=True)
@@ -163,25 +160,30 @@ async def scan_cohorts(orch,symbol,*,signals,bars,assess,spec,dl,spread_pts,htf,
         ichi_m15=int(sign*ichi),diagnostic_id=frame["id"])
     dl_align=dl.prob_up if signal.side==Side.BUY else dl.prob_down
     bandit_weight=entry["weight"]
-    if orch.supervisor.active:
-        ledger.reviewing.add(symbol)
+    # Track 1: Full Entry (No-LLM) opens immediately without waiting for LLM
+    if need_full:
+        await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,entry["features"].tolist(),
+            veto="NONE",frame=frame,bandit_weight=bandit_weight)
+    # Track 2: Full Entry + LLM runs independently through the AI Supervisor gate
+    if need_veto:
+        veto_book.reviewing.add(symbol)
         await orch.signal_stage(frame,"LLM","PENDING","Final veto review")
         task=asyncio.create_task(review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,context,entry["features"].tolist(),bars,dl,frame,bandit_weight=bandit_weight))
         orch._cohort_tasks.add(task)
         task.add_done_callback(orch._cohort_tasks.discard)
-    else:
+    elif not orch.supervisor.active:
         await orch.signal_stage(frame,"LLM","DISABLED","Full Entry without LLM veto")
-        await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,entry["features"].tolist(),frame=frame,bandit_weight=bandit_weight)
     await orch._save_paper()
 
 
 async def fill_cohort(orch,name,signal,assess,spec,probability,dl_align,context,features,multiplier=1.,veto="",frame=None,*,bandit_weight=.25):
-    if any(signal.symbol in b.positions for b in orch.paper_books.values()):return False
+    book=orch.paper_books[name]
+    if signal.symbol in book.positions:return False
     tick=orch.ticks.get(signal.symbol)
     if tick is None or abs(utc_now_ms()-tick.timestamp_ms)>15000:
         if frame:await orch.signal_stage(frame,"RISK","REJECT","Stale market quote")
         return False
-    if any(p.symbol not in orch.ticks or abs(utc_now_ms()-orch.ticks[p.symbol].timestamp_ms)>15000 for b in orch.paper_books.values() for p in b.positions.values()):
+    if any(p.symbol not in orch.ticks or abs(utc_now_ms()-orch.ticks[p.symbol].timestamp_ms)>15000 for p in book.positions.values()):
         if frame:await orch.signal_stage(frame,"RISK","REJECT","Stale portfolio quote")
         return False
     shield=orch.shields.evaluate(signal.symbol,tick.spread_points)
@@ -209,7 +211,8 @@ async def fill_cohort(orch,name,signal,assess,spec,probability,dl_align,context,
 
 
 async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,context,features,bars,dl,frame,*,bandit_weight=.25):
-    ledger=orch.paper_books["full"]
+    veto_book=orch.paper_books["veto"]
+    full_book=orch.paper_books["full"]
     generation=orch.paper_generation
     try:
         account,positions=account_context(orch,"veto")
@@ -222,29 +225,34 @@ async def review_cohort(orch,signal,assess,spec,probability,dl_align,spread_pts,
             ctx=build_context(signal=signal,spec=spec,volume=risk.volume,sl=risk.adjusted_sl,tp=risk.adjusted_tp,
                 spread_points=spread_pts,bars=bars,ind=assess.indicators,dl_up=dl.prob_up,dl_down=dl.prob_down,
                 ml_prob=probability,bandit_weight=bandit_weight,open_positions=positions,recent_trades=[],daily_dd_pct=account.daily_dd_pct,
-                max_daily_dd_pct=orch.config.risk.max_daily_drawdown_pct,consecutive_losses=ledger.losses,hour_utc=datetime.now(timezone.utc).hour)
+                max_daily_dd_pct=orch.config.risk.max_daily_drawdown_pct,consecutive_losses=veto_book.losses,hour_utc=datetime.now(timezone.utc).hour)
             verdict=await orch.supervisor.review(ctx)
         else:
             if orch.supervisor.brief_is_due():await orch.refresh_supervisor_brief()
             verdict=orch.supervisor.evaluate_from_brief(signal.symbol,signal.side,signal.strategy_id)
         if generation!=orch.paper_generation:return
+        full_pos=full_book.positions.get(signal.symbol)
         if verdict.error or not verdict.allows_entry:
-            await orch.signal_stage(frame,"LLM","ERROR" if verdict.error else "REJECT",f"LLM unavailable: {verdict.error}" if verdict.error else f"LLM vetoed; virtual Full Entry only. {getattr(verdict, 'reason', '')}")
-            await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,features,veto="NONE" if verdict.error else "REJECT",frame=frame,bandit_weight=bandit_weight)
+            vtag="NONE" if verdict.error else "REJECT"
+            if full_pos is not None:
+                full_pos.veto=vtag
+            await orch.signal_stage(frame,"LLM","ERROR" if verdict.error else "REJECT",f"LLM unavailable: {verdict.error}" if verdict.error else f"LLM vetoed; Full Entry + LLM skipped. {getattr(verdict, 'reason', '')}")
             return
+        vtag="APPROVE" if verdict.size_multiplier>=1 else "REDUCE"
+        if full_pos is not None:
+            full_pos.veto=vtag
         tick=orch.ticks.get(signal.symbol)
         px=tick.ask if tick and signal.side==Side.BUY else tick.bid if tick else signal.entry_price
         if price_drifted(signal.side,signal.entry_price,px,signal.atr,orch.config.supervisor.max_price_drift_atr):
             await orch.signal_stage(frame,"RISK","REJECT","Price drift during final LLM review")
             return
-        await orch.signal_stage(frame,"LLM","PASS","APPROVE" if verdict.size_multiplier>=1 else "REDUCE")
+        await orch.signal_stage(frame,"LLM","PASS",vtag)
         await fill_cohort(orch,"veto",signal,assess,spec,probability,dl_align,context,features,
-            min(1.,max(0.,verdict.size_multiplier)),veto="APPROVE" if verdict.size_multiplier>=1 else "REDUCE",frame=frame,bandit_weight=bandit_weight)
+            min(1.,max(0.,verdict.size_multiplier)),veto=vtag,frame=frame,bandit_weight=bandit_weight)
     except Exception:
         logging.getLogger(__name__).exception("Paper final LLM veto failed")
         if generation==orch.paper_generation:
-            await orch.signal_stage(frame,"LLM","ERROR","LLM review failed; virtual Full Entry only")
-            await fill_cohort(orch,"full",signal,assess,spec,probability,dl_align,context,features,frame=frame,bandit_weight=bandit_weight)
+            await orch.signal_stage(frame,"LLM","ERROR","LLM review failed; Full Entry + LLM skipped")
     finally:
-        ledger.reviewing.discard(signal.symbol)
+        veto_book.reviewing.discard(signal.symbol)
         await orch._save_paper()

@@ -42,9 +42,18 @@ async def scan(orch, monkeypatch, probability=.8, candidates=None, dl=None):
         spread_pts=10., htf=(0,0), ichi=0, previous_day=None)
 
 
-@pytest.mark.parametrize("verdict,book",[("off","full"),("approve","veto"),("reject","full"),("error","full"),("reduce","veto")])
+@pytest.mark.parametrize(
+    "verdict,expected_books",
+    [
+        ("off", {"full"}),
+        ("approve", {"full", "veto"}),
+        ("reject", {"full"}),
+        ("error", {"full"}),
+        ("reduce", {"full", "veto"}),
+    ],
+)
 @pytest.mark.asyncio
-async def test_two_modes_route_once_after_final_llm_verdict(tmp_path,monkeypatch,verdict,book):
+async def test_two_modes_run_in_parallel_full_without_llm_and_veto_through_llm(tmp_path,monkeypatch,verdict,expected_books):
     import asyncio
     orch,db=setup(tmp_path)
     if verdict!="off":
@@ -56,7 +65,8 @@ async def test_two_modes_route_once_after_final_llm_verdict(tmp_path,monkeypatch
         await scan(orch,monkeypatch)
         await asyncio.gather(*orch._cohort_tasks)
         positions=orch.paper_snapshot()["positions"]
-        assert len(positions)==1 and positions[0]["book"]==book
+        assert {p["book"] for p in positions}==expected_books
+        assert len(positions)==len(expected_books)
         assert len(orch.paper_books)==2
         frame=orch.signal_diagnostics[0]
         assert frame["stages"]["ML"]["status"]=="PASS"
@@ -68,7 +78,7 @@ async def test_two_modes_route_once_after_final_llm_verdict(tmp_path,monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_pending_llm_opens_no_duplicate_and_rejection_keeps_full_entry(tmp_path,monkeypatch):
+async def test_pending_llm_opens_full_immediately_without_duplicate_llm_review(tmp_path,monkeypatch):
     import asyncio
     orch,db=setup(tmp_path)
     release=asyncio.Event()
@@ -80,12 +90,13 @@ async def test_pending_llm_opens_no_duplicate_and_rejection_keeps_full_entry(tmp
     try:
         await scan(orch,monkeypatch)
         await scan(orch,monkeypatch)
-        assert not orch.paper_snapshot()["positions"]
+        # Full Entry opens immediately without waiting for LLM; only 1 pending LLM task
+        assert {p["book"] for p in orch.paper_snapshot()["positions"]}=={"full"}
         assert len(orch._cohort_tasks)==1
         release.set()
         await asyncio.gather(*orch._cohort_tasks)
-        assert len(orch.paper_snapshot()["positions"])==1
-        assert orch.paper_snapshot()["positions"][0]["book"]=="full"
+        assert {p["book"] for p in orch.paper_snapshot()["positions"]}=={"full"}
+        assert orch.paper_books["full"].positions["XAUUSD"].veto=="REJECT"
     finally:
         release.set()
         await orch.stop_background_tasks()
