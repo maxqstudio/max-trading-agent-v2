@@ -76,6 +76,7 @@ def test_orchestrator_m15_scans_once_per_completed_m15_candle(tmp_path: Path, mo
     cfg.app.kill_switch_path = str(tmp_path / "kill.json")
     cfg.shields.news_blackout_enabled = False
     cfg.shields.rollover_blackout_enabled = False
+    cfg.shields.friday_flatten_enabled = False
 
     db = Database(cfg.app.database_path)
     orch = TradingOrchestrator(cfg, EnvSettings(_env_file=None), db, llm_router=LLMRouter(resolved=[]))

@@ -718,6 +718,12 @@ class TradingOrchestrator:
             if v_evs:
                 await self._handle_governor_events(v_evs)
 
+        # Friday pre-close auto-flatten on tick (do not wait for M15 bar close)
+        if self.open_positions and self.shields.evaluate(
+            self.open_positions[0].symbol, 0.0, now_utc=datetime.fromtimestamp(now_sec, tz=timezone.utc)
+        ).should_flatten:
+            await self.trigger_flatten_all("FRIDAY_CLOSE_FLATTEN")
+
         # Persist what we know about open MT5 positions whenever the set changes, so a position
         # that closes while the bot is off is still recorded on the next start.
         sig = tuple(sorted(self.order_sm.active_positions))
@@ -1466,6 +1472,20 @@ class TradingOrchestrator:
                         p.last_rl_action = chosen.value
             if self.risk.killed:
                 action,close_reason = "CLOSE","KILL_SWITCH"
+            else:
+                now_dt = datetime.fromtimestamp(now_sec, tz=timezone.utc)
+                if self.shields.evaluate(tk.symbol, tk.spread_points, now_utc=now_dt).should_flatten:
+                    action, close_reason = "CLOSE", "FRIDAY_CLOSE_FLATTEN"
+                elif self.shields.is_friday_pre_flatten_be_window(now_dt):
+                    direction = 1 if p.side == Side.BUY else -1
+                    be_px = p.entry_price + direction * (spread_px + comm_px)
+                    min_stop = (spec.stops_level * spec.point) if spec else 0.0
+                    above_be = (px - be_px) * direction
+                    if above_be >= 0.0:
+                        if p.mae_r <= -0.15:
+                            action, close_reason = "CLOSE", "FRIDAY_PRE_FLATTEN_BE"
+                        elif (be_px - p.sl) * direction > 0.0 and above_be > min_stop:
+                            action, new_sl = "MOVE_SL", be_px
             if action == "MOVE_SL":
                 p.sl = round(new_sl, spec.digits if spec else 5)
                 changed = True
@@ -1866,6 +1886,29 @@ class TradingOrchestrator:
                     sl=lock_sl if lock_action == "MOVE_SL" else pos.sl,cost_px=spread_px+comm_px)
                 if staged is not None:
                     lock_action,lock_sl = "MOVE_SL",staged
+            # Friday 1-hour pre-flatten BE protection (e.g. 19:45-20:44 UTC): lock BE or exit recovering trades at BE
+            now_dt = datetime.fromtimestamp(now_ms // 1000, tz=timezone.utc)
+            if self.shields.is_friday_pre_flatten_be_window(now_dt):
+                direction = 1 if meta.side == Side.BUY else -1
+                be_px = meta.entry_price + direction * (spread_px + comm_px)
+                min_stop = spec.stops_level * spec.point
+                above_be = (pos.current_price - be_px) * direction
+                if above_be >= 0.0:
+                    if meta.mae_r <= -0.15:
+                        self.order_sm.enqueue_close(pos.ticket, pos.symbol, "FRIDAY_PRE_FLATTEN_BE")
+                        await self._log_decision(
+                            DecisionEvent(
+                                symbol=pos.symbol,
+                                category="EXEC",
+                                tag="FRIDAY PRE-FLATTEN BE",
+                                strategy_id=meta.strategy_id,
+                                side=meta.side.value,
+                                message=f"#{pos.ticket} exited at BE before Friday weekend close (MAE {meta.mae_r:.2f}R)",
+                            )
+                        )
+                        continue
+                    if (be_px - pos.sl) * direction > 0.0 and above_be > min_stop:
+                        lock_action, lock_sl = "MOVE_SL", be_px
             if lock_action == "MOVE_SL":
                 lock_sl = round(lock_sl, spec.digits)
                 ref = meta.last_sl_request or pos.sl

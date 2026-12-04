@@ -38,6 +38,8 @@ def test_profit_lock_sell_side_and_spread_cost():
 
 def test_lower_cohorts_share_fixed_profit_lock(tmp_path: Path):
     cfg = load_trading_config(local_path=None)
+    cfg.shields.friday_flatten_enabled = False
+    cfg.shields.rollover_blackout_enabled = False
     cfg.app.database_path = str(tmp_path / "b.db")
     cfg.app.snapshots_dir = str(tmp_path / "s")
     cfg.app.kill_switch_path = str(tmp_path / "k.json")

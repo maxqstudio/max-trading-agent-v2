@@ -73,6 +73,17 @@ class MarketShields:
             return True
         return False
 
+    def is_friday_pre_flatten_be_window(self, now_utc: datetime | None = None, lead_minutes: int = 60) -> bool:
+        """True during the ``lead_minutes`` (default 60m) before Friday pre-close flatten."""
+        if not self.config.friday_flatten_enabled:
+            return False
+        now = now_utc or datetime.now(timezone.utc)
+        if now.weekday() != 4:
+            return False
+        cur_min = now.hour * 60 + now.minute
+        flat_min = _parse_hhmm(self.config.friday_flatten_utc)
+        return (flat_min - lead_minutes) <= cur_min < flat_min
+
     def evaluate(
         self,
         symbol: str,
