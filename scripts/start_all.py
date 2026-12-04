@@ -31,8 +31,12 @@ URL = "http://127.0.0.1:8765"
 
 
 def venv_python() -> Path:
+    for name in (".venv312", ".venv"):
+        cand = ROOT / name / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+        if cand.exists():
+            return cand
     win = ROOT / ".venv" / "Scripts" / "python.exe"
-    return win if win.exists() or os.name == "nt" else ROOT / ".venv" / "bin" / "python"
+    return win if os.name == "nt" else ROOT / ".venv" / "bin" / "python"
 
 
 def step(n: int, total: int, text: str) -> None:

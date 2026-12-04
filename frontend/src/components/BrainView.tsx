@@ -179,8 +179,23 @@ export const BrainView: React.FC<{ symbols: string[] }> = ({ symbols }) => {
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
         <div className="xl:col-span-6 cockpit-card rounded-lg p-3.5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-bold uppercase tracking-wider">ML Pillar: Calibrated HistGradientBoosting</h3>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider">
+                {data?.ml_diagnostics?.backend === 'catboost'
+                  ? 'ML Pillar: CatBoost Ordered Boosting'
+                  : 'ML Pillar: Calibrated HistGradientBoosting'}
+              </h3>
+              <span
+                className={`px-1.5 py-0.5 rounded mono text-[10px] font-bold uppercase ${
+                  data?.ml_diagnostics?.backend === 'catboost'
+                    ? 'bg-[#06B6D4]/15 text-[#06B6D4]'
+                    : 'bg-[#8A9BB5]/15 text-[#8A9BB5]'
+                }`}
+              >
+                {data?.ml_diagnostics?.backend === 'catboost' ? 'CATBOOST' : 'HIST_GB'}
+              </span>
+            </div>
             <span className="mono text-xs text-[#8A9BB5]">
               Brier: <b className="text-white">{data?.ml_diagnostics?.brier_score ?? '0.25'}</b> • Cutoff: <b className="text-[#F59E0B]">{data?.ml_min_probability ?? 0.56}</b>
             </span>
