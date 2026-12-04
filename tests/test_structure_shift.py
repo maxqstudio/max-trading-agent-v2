@@ -168,6 +168,8 @@ def test_paper_cohorts_step_their_stop_at_a_stage(tmp_path):
 
     from backend.core.models import TickSnapshot, utc_now_ms
     orch, db = _orch(tmp_path)
+    orch.config.shields.friday_flatten_enabled = False
+    orch.config.shields.rollover_blackout_enabled = False
 
     async def run():
         await db.connect()

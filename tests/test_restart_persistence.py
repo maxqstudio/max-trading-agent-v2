@@ -19,6 +19,8 @@ def make(tmp_path: Path) -> tuple[TradingOrchestrator, Database]:
     cfg.app.database_path = str(tmp_path / "p.db")
     cfg.app.snapshots_dir = str(tmp_path / "snaps")
     cfg.app.kill_switch_path = str(tmp_path / "kill.json")
+    cfg.shields.friday_flatten_enabled = False
+    cfg.shields.rollover_blackout_enabled = False
     env = EnvSettings(bridge_auth_token="b" * 32, control_api_token="c" * 32, _env_file=None)
     db = Database(cfg.app.database_path)
     return TradingOrchestrator(cfg, env, db, llm_router=LLMRouter(resolved=[])), db

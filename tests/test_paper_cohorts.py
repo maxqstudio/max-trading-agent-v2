@@ -17,6 +17,7 @@ def setup(tmp_path):
     cfg.app.kill_switch_path = str(tmp_path / "kill.json")
     cfg.shields.news_blackout_enabled = False
     cfg.shields.rollover_blackout_enabled = False
+    cfg.shields.friday_flatten_enabled = False
     cfg.risk.max_cost_to_risk_ratio = .5
     cfg.filters.block_breakout_in_ranging = False
     db = Database(cfg.app.database_path)
