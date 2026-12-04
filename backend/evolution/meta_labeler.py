@@ -11,6 +11,14 @@ from sklearn.metrics import brier_score_loss
 
 from backend.features.dataset import META_FEATURE_NAMES
 
+try:
+    from catboost import CatBoostClassifier
+
+    _HAS_CATBOOST = True
+except Exception:  # noqa: BLE001
+    CatBoostClassifier = None  # type: ignore[assignment]
+    _HAS_CATBOOST = False
+
 
 def effective_ml_cutoff(ml_min_probability: float, rr_ratio: float) -> float:
     """RR-aware calibrated win probability cutoff so positive-EV high-RR setups are not starved.
@@ -28,11 +36,20 @@ def effective_ml_cutoff(ml_min_probability: float, rr_ratio: float) -> float:
 
 
 class CalibratedMetaLabeler:
-    """Pillar 2 (ML): Calibrated HistGradientBoosting Meta-Labeler predicting P(win | signal, regime, DL, spread)."""
+    """Pillar 2 (ML): Calibrated CatBoost (with HistGradientBoosting fallback) Meta-Labeler.
 
-    def __init__(self, random_state: int = 42) -> None:
+    Predicts P(win | signal, regime, DL, spread, structure) on chronological walk-forward splits.
+    Uses CatBoost Ordered Boosting + symmetric oblivious trees when ``catboost`` is installed
+    (stronger generalization on small/medium noisy tabular trade datasets), and falls back
+    gracefully to scikit-learn ``HistGradientBoostingClassifier`` when unavailable.
+    """
+
+    def __init__(self, random_state: int = 42, preferred_backend: str = "auto") -> None:
         self.random_state = random_state
+        self.preferred_backend = preferred_backend
+        self.backend: str = "catboost" if (preferred_backend != "hist_gb" and _HAS_CATBOOST) else "hist_gb"
         self.model: Any | None = None
+        self.n_features: int | None = None
         self.trained: bool = False
         self.brier_score: float = 0.25
         self.oos_accuracy: float = 0.50
@@ -51,6 +68,75 @@ class CalibratedMetaLabeler:
             {"name": "raw_confidence", "importance": 0.12},
             {"name": "dl_vol_expansion", "importance": 0.10},
         ]
+
+    def _use_catboost(self) -> bool:
+        return self.preferred_backend != "hist_gb" and _HAS_CATBOOST and CatBoostClassifier is not None
+
+    def _fit_catboost(
+        self,
+        x_tr: np.ndarray,
+        y_tr: np.ndarray,
+        sw_tr: np.ndarray | None,
+    ) -> Any:
+        # Chronological early-stopping validation tail (last 18% of train, never touching OOS!)
+        n_tr = len(x_tr)
+        val_n = max(12, int(n_tr * 0.18))
+        use_es = n_tr >= 60 and len(np.unique(y_tr[-val_n:])) >= 2 and len(np.unique(y_tr[:-val_n])) >= 2
+
+        clf = CatBoostClassifier(
+            iterations=240,
+            depth=4,
+            learning_rate=0.04,
+            l2_leaf_reg=6.0,
+            random_strength=1.5,
+            boosting_type="Ordered",
+            loss_function="Logloss",
+            eval_metric="Logloss",
+            random_seed=self.random_state,
+            thread_count=2,
+            allow_writing_files=False,
+            verbose=False,
+        )
+        if use_es:
+            x_fit, y_fit = x_tr[:-val_n], y_tr[:-val_n]
+            x_val, y_val = x_tr[-val_n:], y_tr[-val_n:]
+            sw_fit = sw_tr[:-val_n] if sw_tr is not None else None
+            clf.fit(
+                x_fit,
+                y_fit,
+                sample_weight=sw_fit,
+                eval_set=(x_val, y_val),
+                early_stopping_rounds=35,
+                use_best_model=True,
+                verbose=False,
+            )
+        else:
+            clf.fit(x_tr, y_tr, sample_weight=sw_tr, verbose=False)
+        return clf
+
+    def _fit_hist_gb(
+        self,
+        x_tr: np.ndarray,
+        y_tr: np.ndarray,
+        sw_tr: np.ndarray | None,
+    ) -> Any:
+        base = HistGradientBoostingClassifier(
+            max_iter=80,
+            max_depth=4,
+            learning_rate=0.06,
+            min_samples_leaf=max(5, min(15, len(x_tr) // 10)),
+            l2_regularization=1.0,
+            random_state=self.random_state,
+        )
+        class_counts = np.bincount(y_tr.astype(int))
+        min_class = int(np.min(class_counts)) if len(class_counts) >= 2 else 0
+        if len(x_tr) >= 40 and min_class >= 6:
+            cv_folds = min(3, min_class)
+            clf = CalibratedClassifierCV(base, method="sigmoid", cv=cv_folds)
+            clf.fit(x_tr, y_tr, sample_weight=sw_tr)
+            return clf
+        base.fit(x_tr, y_tr, sample_weight=sw_tr)
+        return base
 
     def fit_purged_walk_forward(
         self,
@@ -76,26 +162,14 @@ class CalibratedMetaLabeler:
             sw_tr = np.asarray(sample_weight, dtype=np.float64) if sample_weight is not None else None
             x_oos, y_oos = x[-max(8, n // 4) :], y[-max(8, n // 4) :]
 
-        base = HistGradientBoostingClassifier(
-            max_iter=80,
-            max_depth=4,
-            learning_rate=0.06,
-            min_samples_leaf=max(5, min(15, len(x_tr) // 10)),
-            l2_regularization=1.0,
-            random_state=self.random_state,
-        )
-
-        class_counts = np.bincount(y_tr.astype(int))
-        min_class = int(np.min(class_counts)) if len(class_counts) >= 2 else 0
-        if len(x_tr) >= 40 and min_class >= 6:
-            cv_folds = min(3, min_class)
-            clf = CalibratedClassifierCV(base, method="sigmoid", cv=cv_folds)
-            clf.fit(x_tr, y_tr, sample_weight=sw_tr)
-            self.model = clf
+        if self._use_catboost():
+            self.model = self._fit_catboost(x_tr, y_tr, sw_tr)
+            self.backend = "catboost"
         else:
-            base.fit(x_tr, y_tr, sample_weight=sw_tr)
-            self.model = base
+            self.model = self._fit_hist_gb(x_tr, y_tr, sw_tr)
+            self.backend = "hist_gb"
 
+        self.n_features = int(x.shape[1])
         self.trained = True
         self.n_samples = n
 
@@ -149,11 +223,11 @@ class CalibratedMetaLabeler:
             sp_pen = np.clip(x[:, 17] * 0.25, 0.0, 0.25)
             dl_boost = (x[:, 20] - 0.33) * 0.25
             return np.clip(raw_conf - sp_pen + dl_boost, 0.25, 0.85)
-        n_in = getattr(self.model, "n_features_in_", None)
-        if n_in is not None and x.shape[1] > n_in:
-            x = x[:, :n_in]  # model trained before newer features were appended
-        probs = self.model.predict_proba(x)
-        if probs.shape[1] == 2:
+        n_in = self.n_features or getattr(self.model, "n_features_in_", None) or getattr(self.model, "feature_count_", None)
+        if n_in is not None and x.shape[1] > int(n_in):
+            x = x[:, : int(n_in)]  # model trained before newer features were appended
+        probs = np.asarray(self.model.predict_proba(x), dtype=np.float64)
+        if probs.ndim == 2 and probs.shape[1] == 2:
             return probs[:, 1]
         return np.full((len(x),), 0.55, dtype=np.float64)
 
@@ -170,13 +244,13 @@ class CalibratedMetaLabeler:
     def diagnostics(self) -> dict[str, Any]:
         return {
             "trained": self.trained,
+            "backend": getattr(self, "backend", "hist_gb"),
             "samples": self.n_samples,
             "brier_score": round(self.brier_score, 4),
             "oos_accuracy": round(self.oos_accuracy, 4),
             "calibration_points": self.calibration_points,
             "feature_importances": self.feature_importances,
         }
-
 
     # --- Persistence (local snapshots dir only; *.pkl is git-ignored) ---
     def save(self, path: str | Path) -> None:
@@ -198,6 +272,8 @@ class CalibratedMetaLabeler:
             with p.open("rb") as fh:
                 state = pickle.load(fh)  # noqa: S301 - trusted local snapshot written by save()
             self.__dict__.update(state)
+            if not hasattr(self, "backend"):
+                self.backend = "hist_gb"
             return True
         except Exception:
             return False

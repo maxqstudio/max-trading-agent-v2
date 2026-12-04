@@ -27,15 +27,23 @@ async def test_original_rl1_selection_precedes_ml_and_does_not_rerank_after_reje
     finally:await db.close()
 
 
-def test_meta_labeler_still_uses_calibrated_hist_gradient_boosting():
+def test_meta_labeler_uses_catboost_or_calibrated_hist_gradient_boosting():
     import numpy as np
-    from backend.evolution.meta_labeler import CalibratedMetaLabeler
+    from backend.evolution.meta_labeler import _HAS_CATBOOST, CalibratedMetaLabeler
     from backend.features.dataset import META_FEATURE_NAMES
     from sklearn.calibration import CalibratedClassifierCV
     from sklearn.ensemble import HistGradientBoostingClassifier
     rng=np.random.default_rng(42)
     x=rng.normal(size=(80,len(META_FEATURE_NAMES)))
+    y=(x[:,0]>0).astype(int)
     ml=CalibratedMetaLabeler()
-    ml.fit_purged_walk_forward(x,(x[:,0]>0).astype(int))
-    assert isinstance(ml.model,CalibratedClassifierCV)
-    assert isinstance(ml.model.estimator,HistGradientBoostingClassifier)
+    ml.fit_purged_walk_forward(x,y)
+    if _HAS_CATBOOST:
+        assert ml.backend=="catboost"
+    else:
+        assert isinstance(ml.model,CalibratedClassifierCV)
+        assert isinstance(ml.model.estimator,HistGradientBoostingClassifier)
+    ml_fb=CalibratedMetaLabeler(preferred_backend="hist_gb")
+    ml_fb.fit_purged_walk_forward(x,y)
+    assert isinstance(ml_fb.model,CalibratedClassifierCV)
+    assert isinstance(ml_fb.model.estimator,HistGradientBoostingClassifier)
